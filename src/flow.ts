@@ -1,8 +1,8 @@
 import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, extname, join } from "node:path";
-import type { Locator, Page } from "playwright-core";
-import { HOME_DIR, getFlowPage, inEnglish } from "./chrome.js";
+import type { CDPSession, Locator, Page } from "playwright-core";
+import { HOME_DIR, defaultFlowPage, flowTabs, getFlowPage, inEnglish, projectIdOf } from "./chrome.js";
 import type { Job } from "./queue.js";
 import { extractZip } from "./platform.js";
 
@@ -38,6 +38,57 @@ export async function getFlowState(detailed = false): Promise<FlowState> {
     state.composer = await settingsTrigger(page).innerText().then((t) => t.replace(/\s+/g, " ").trim(), () => undefined);
   }
   return state;
+}
+
+// Every Flow tab open in the Flow Chrome, with the project it holds (one tab per project, 2026-12-28). A project's name
+// is the "Editable text" box on its own page (see createProject); it is read only while the tab shows the project
+// itself, and remembered for when the tab is inside an edit or character view.
+const projectTitles = new Map<string, string>();
+export interface FlowTab {
+  page: Page;
+  flow_project?: string;
+  title?: string;
+  url: string;
+  default: boolean;
+}
+export async function listTabs(): Promise<FlowTab[]> {
+  const first = await defaultFlowPage().catch(() => undefined);
+  return Promise.all(
+    (await flowTabs()).map(async (page) => {
+      const url = page.url();
+      const id = projectIdOf(url);
+      if (id && new URL(url).pathname.replace(/\/$/, "").endsWith(`/project/${id}`)) {
+        const name = await page.getByRole("textbox", { name: "Editable text" }).first().inputValue({ timeout: 1000 }).catch(() => "");
+        if (name.trim()) projectTitles.set(id, name.trim());
+      }
+      return { page, flow_project: id, title: id ? projectTitles.get(id) : undefined, url, default: page === first };
+    }),
+  );
+}
+
+// Jobs running right now, in any tab. An edit, a continued shot and an agent batch have no quote, so their cost is read
+// off the account's balance before and after - which is only that job's own cost when nothing was spending in another
+// tab meanwhile. The figure is still reported, with a note saying what it may include.
+const inFlight = new Set<Job>();
+const overlapped = new WeakSet<Job>();
+export async function alongside<T>(job: Job, work: () => Promise<T>): Promise<T> {
+  for (const other of inFlight) {
+    overlapped.add(other);
+    overlapped.add(job);
+  }
+  inFlight.add(job);
+  try {
+    return await work();
+  } finally {
+    inFlight.delete(job);
+  }
+}
+function measuredCost(job: Job, before: number | undefined, after: number | undefined): void {
+  if (before === undefined || after === undefined) return;
+  job.credits = before - after;
+  if (overlapped.has(job)) {
+    job.note = [job.note, "cost read off the balance while other tabs were working, so it may include their spend"].filter(Boolean).join(" · ");
+  }
 }
 
 // Menus close on Escape; the account panel does not and needs its own close button.
@@ -433,11 +484,22 @@ async function openSettings(page: Page): Promise<void> {
   if (!(await open())) throw new Error("Could not open Flow's generation settings popover.");
 }
 
+// A control whose accessible name is its label alone, or its label after an icon's own word ("apps All"). One install
+// of this tool was patched by hand on 2026-12-17/18 to match names that way after Flow's agent-first layout reached
+// its account (tabs in the media picker, radios, "Upload media"); the exact names the rest of this file uses were
+// mapped on another account the day before. Exact comes first everywhere; this is only tried when it finds
+// nothing, so it cannot change a run that works.
+const endingIn = (label: string) => new RegExp(`(^|\\s)${label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`);
+
 async function pickRadio(page: Page, name: string | RegExp): Promise<void> {
-  const radio = page.getByRole("radio", { name, exact: typeof name === "string" }).first();
+  let radio = page.getByRole("radio", { name, exact: typeof name === "string" }).first();
   // The Escape that closes the model menu when no model change is needed can close the whole settings popover with
   // it (a brand-new project already on the newest Nano Banana: "Flow has no "x2" option"), so reopen it and look again.
   if (!(await radio.isVisible().catch(() => false))) await openSettings(page).catch(() => undefined);
+  if (typeof name === "string" && !(await radio.isVisible().catch(() => false))) {
+    const loose = page.getByRole("radio", { name: endingIn(name) }).first();
+    if (await loose.isVisible().catch(() => false)) radio = loose;
+  }
   if (!(await radio.isVisible().catch(() => false))) {
     throw new Error(`Flow has no "${name}" option for the current mode/model.`);
   }
@@ -573,7 +635,17 @@ async function applySettings(page: Page, job: Job, direct = false): Promise<numb
   // when the newest (Nano Banana 3 since 2026-12-08) keeps every shape and its menu.
   const model = s.type === "image" && LEGACY_IMAGE_MODEL.test(s.model ?? "") ? LATEST_IMAGE_MODEL : s.model;
   if (model) await pickModel(page, model);
-  if (s.aspect_ratio) await pickAspect(page, s.aspect_ratio);
+  if (s.aspect_ratio) {
+    await pickAspect(page, s.aspect_ratio).catch((err: Error) => {
+      // That hand-patched install found no shape control at all for /image on 2026-12-17 and asked for the shape in
+      // the prompt instead, which worked there. Kept as the last resort for exactly that case (a direct
+      // image, no control found), so an image is never refused over its shape; anything else still fails as before.
+      if (!direct || s.type !== "image" || !/has no "|no aspect ratio control/.test(err.message)) throw err;
+      const shape = s.aspect_ratio === "1:1" ? "square" : Number(s.aspect_ratio!.split(":")[0]) > Number(s.aspect_ratio!.split(":")[1]) ? "landscape, wider than tall" : "portrait, taller than wide";
+      if (!s.prompt.includes(s.aspect_ratio!)) s.prompt = `${s.aspect_ratio} aspect ratio (${shape}). ${s.prompt}`;
+      job.note = [job.note, `Flow showed no shape setting for this image, so ${s.aspect_ratio} was asked for in the prompt`].filter(Boolean).join(" · ");
+    });
+  }
   if (s.type === "video" && s.resolution) await pickRadio(page, new RegExp(`^${s.resolution}`));
   if (s.type === "video" && s.duration) await pickDuration(page, s.duration);
   await pickRadio(page, `x${s.variants ?? 1}`);
@@ -636,7 +708,7 @@ async function uploadAsset(page: Page, job: Job, file: string, label: string): P
   stageCopy(file, staged);
   await scrollToTop(page);
   const menu = page.getByRole("button", { name: "Add media menu" });
-  const chooser = page.waitForEvent("filechooser", { timeout: 15_000 });
+  const chooser = page.waitForEvent("filechooser", { timeout: 30_000 });
   chooser.catch(() => {});
   if (await menu.isVisible().catch(() => false)) {
     await menu.click();
@@ -652,12 +724,14 @@ async function uploadAsset(page: Page, job: Job, file: string, label: string): P
       await dismissOverlays(page).catch(() => {});
     }
     await ingredients.click({ timeout: 15_000 });
-    await page.getByRole("button", { name: "Upload media", exact: true }).click({ timeout: 8000 });
+    const exact = page.getByRole("button", { name: "Upload media", exact: true });
+    const found = await exact.waitFor({ state: "visible", timeout: 8000 }).then(() => true, () => false);
+    await (found ? exact : page.getByRole("button", { name: endingIn("Upload media") }).first()).click({ timeout: 8000 });
   }
   await (await chooser).setFiles(staged);
   await waitForUpload(page, name, 90_000);
   // The picker can stay open over the composer after an upload.
-  if (await page.getByRole("button", { name: "Upload media", exact: true }).isVisible().catch(() => false)) {
+  if (await page.getByRole("button", { name: endingIn("Upload media") }).first().isVisible().catch(() => false)) {
     await page.keyboard.press("Escape");
     await pause(page, 600);
   }
@@ -674,7 +748,13 @@ const optionByName = (list: Locator, name: string) =>
 // Option names are "<asset name>" or "<asset name> Image|Video", so match on the prefix.
 export async function attachAsset(page: Page, opener: Locator, assetName: string): Promise<void> {
   const list = page.getByRole("listbox", { name: "Asset list" });
-  const all = page.getByRole("tab", { name: "All", exact: true });
+  const tabNamed = async (label: string) => {
+    const exact = page.getByRole("tab", { name: label, exact: true });
+    if (await exact.isVisible().catch(() => false)) return exact;
+    const loose = page.getByRole("tab", { name: endingIn(label) }).first();
+    return (await loose.isVisible().catch(() => false)) ? loose : exact;
+  };
+  let all = page.getByRole("tab", { name: "All", exact: true });
   const shows = (l: Locator, ms: number) => l.waitFor({ state: "visible", timeout: ms }).then(() => true, () => false);
   // Twice on 2026-10-09 (a character, then an uploaded still) the click on the opener produced no picker at all, and
   // the job died waiting for it. It never reproduced when replayed, so it was something transient in the way - most
@@ -690,6 +770,7 @@ export async function attachAsset(page: Page, opener: Locator, assetName: string
     opened = await Promise.race([shows(list, 5000), shows(all, 5000)]);
   }
   if (!opened) throw new Error(`Flow's media picker did not open (three tries) while attaching "${assetName}". Nothing was generated.`);
+  all = await tabNamed("All");
   // The picker reopens on whichever tab was used last (Characters, after a character), so start from All each time.
   if ((await all.isVisible().catch(() => false)) && (await all.getAttribute("aria-selected")) !== "true") {
     await all.click();
@@ -700,7 +781,7 @@ export async function attachAsset(page: Page, opener: Locator, assetName: string
   // Voices, characters and avatars live behind their own tabs, so look there when "All" does not have it.
   if (!(await option.isVisible().catch(() => false))) {
     for (const tab of ["Voices", "Characters", "Avatars", "Uploads"]) {
-      const t = page.getByRole("tab", { name: tab, exact: true });
+      const t = await tabNamed(tab);
       if (!(await t.isVisible().catch(() => false))) continue;
       await t.click();
       await pause(page, 1200);
@@ -779,18 +860,54 @@ function tileByIdOrTitle(page: Page, id: string, title?: string): TileResolver {
 }
 
 const DOWNLOAD_DIR = join(HOME_DIR, "downloads");
-let downloadsReady = false;
+
+// DOWNLOADS FROM SEVERAL TABS AT ONCE (2026-12-28, one tab per project). Every tab's downloads land in the same folder
+// under a bare id, and "the new file is mine" stopped being true the moment two tabs could download together. Chrome
+// says which tab started which file: with eventsEnabled, the CDP session of a PAGE gets Browser.downloadWillBegin for
+// that page's downloads only, carrying the id the file is saved under (checked in Chrome 159 with four tabs downloading
+// in the same instant: each session heard exactly its own). So each tab keeps one session, listens on it, and takes the
+// file Chrome announced for it.
+interface TabDownloads {
+  id: number;
+  session: CDPSession;
+  begun: { guid: string; name: string }[];
+}
+const tabDownloads = new WeakMap<Page, TabDownloads>();
+let tabCount = 0;
+// Which tab Chrome said each download belongs to (the newest few hundred are plenty).
+const guidOwner = new Map<string, number>();
+const claimed = new Set<string>();
+// Until Chrome has announced a download of a tab's own, nothing proves it will for that tab, so such tabs take turns
+// with each other, as every download did before.
+let turn: Promise<void> = Promise.resolve();
+// Downloads asked for whose file Chrome has not announced yet. While two of them overlap, a file nobody announced
+// could be either's, and neither may take it.
+const unannounced = new Set<object>();
 
 // Playwright keeps a download in a per-connection temp file it can delete from under us; pointing Chrome itself at a
 // directory we own makes the bytes ours the moment they land.
-async function useOwnDownloadDir(page: Page): Promise<void> {
+async function useOwnDownloadDir(page: Page): Promise<TabDownloads> {
   // Setting this once per process was not enough: another CDP client attaching resets it browser-wide, and Chrome
   // quietly goes back to ~/Downloads. Every file we "could not download" tonight was sitting there the whole time,
   // so this is re-asserted before every single download rather than cached behind a flag.
   mkdirSync(DOWNLOAD_DIR, { recursive: true });
-  const cdp = await page.context().newCDPSession(page);
-  await cdp.send("Browser.setDownloadBehavior", { behavior: "allowAndName", downloadPath: DOWNLOAD_DIR, eventsEnabled: true }).catch(() => {});
-  downloadsReady = true;
+  const assert = (t: TabDownloads) => t.session.send("Browser.setDownloadBehavior", { behavior: "allowAndName", downloadPath: DOWNLOAD_DIR, eventsEnabled: true });
+  const known = tabDownloads.get(page);
+  if (known) {
+    // The tab's session outlives reloads; if it has gone all the same, a new one is opened below.
+    if (await assert(known).then(() => true, () => false)) return known;
+    tabDownloads.delete(page);
+  }
+  const session = await page.context().newCDPSession(page);
+  const tab: TabDownloads = { id: ++tabCount, session, begun: [] };
+  session.on("Browser.downloadWillBegin", (e) => {
+    tab.begun.push({ guid: e.guid, name: e.suggestedFilename });
+    guidOwner.set(e.guid, tab.id);
+    if (guidOwner.size > 500) guidOwner.delete(guidOwner.keys().next().value!);
+  });
+  await assert(tab).catch(() => {});
+  tabDownloads.set(page, tab);
+  return tab;
 }
 
 // Chrome's own Downloads folder, where files land whenever the override above has been reset out from under us.
@@ -803,30 +920,101 @@ function downloadsNow(): Set<string> {
   return seen;
 }
 
-// Waits for a file to finish arriving in our download directory and returns it.
-async function waitForDownloadedFile(page: Page, before: Set<string>, timeoutMs: number): Promise<string> {
+// Chrome adds " (1)" to a name that is taken, so a file saved under its real name is matched on the name's stem.
+export const sameDownloadName = (file: string, announcedName: string): boolean => {
+  const stem = basename(announcedName, extname(announcedName));
+  return file === announcedName || (stem.length > 0 && file.startsWith(stem) && extname(file) === extname(announcedName));
+};
+
+// Which of the files now in the download folders is this tab's. `own`: the ids Chrome announced for this tab since the
+// download was asked for. `foreign`: ids announced for other tabs. `alone`: for the whole of this wait, no other tab
+// was waiting for a file Chrome had not announced.
+// A file nobody announced (Chrome's override reset, so it went to ~/Downloads under its real name; or no announcement
+// at all) is only taken when it cannot be another tab's: `alone`, or the file carries the name Chrome announced for
+// this tab.
+export function pickDownload(
+  files: { dir: string; name: string }[],
+  own: { guid: string; name: string }[],
+  foreign: (guid: string) => boolean,
+  alone: boolean,
+): { dir: string; name: string }[] {
+  const mine = files.filter((f) => own.some((d) => d.guid === f.name));
+  if (mine.length) return mine;
+  return files.filter((f) => !foreign(f.name) && (alone || own.some((d) => sameDownloadName(f.name, d.name))));
+}
+
+// Waits for this tab's file to finish arriving and returns it.
+async function waitForDownloadedFile(page: Page, tab: TabDownloads, mark: { seen: Set<string>; from: number; token: object }, timeoutMs: number): Promise<string> {
   const deadline = Date.now() + timeoutMs;
-  let stable: { path: string; size: number } | undefined;
+  // A size per file: one shared "last size" never settled while two new files were in the folder.
+  const sizes = new Map<string, number>();
+  // Once another unannounced download has overlapped this one, an unannounced file stays off limits for the rest of
+  // the wait - also after that other tab has given up, or the one left would take whatever is lying there.
+  let contested = false;
   while (Date.now() < deadline) {
     // Every quarter second: an image is there in well under a second, and a size that held still across two checks
     // still proves Chrome has finished writing it.
     await pause(page, 250);
+    const own = tab.begun.slice(mark.from);
+    if (own.length) unannounced.delete(mark.token);
+    if (unannounced.size > (unannounced.has(mark.token) ? 1 : 0)) contested = true;
     // Both places: ours, and Chrome's own folder for when the override has been reset behind our back.
-    const candidates: string[] = [];
+    const fresh: { dir: string; name: string }[] = [];
     for (const dir of [DOWNLOAD_DIR, SYSTEM_DOWNLOADS]) {
       if (!existsSync(dir)) continue;
       for (const f of readdirSync(dir)) {
-        if (before.has(`${dir}/${f}`) || f.endsWith(".crdownload") || f.startsWith(".")) continue;
-        candidates.push(join(dir, f));
+        if (mark.seen.has(`${dir}/${f}`) || f.endsWith(".crdownload") || f.startsWith(".") || claimed.has(join(dir, f))) continue;
+        fresh.push({ dir, name: f });
       }
     }
-    for (const path of candidates) {
-      const size = statSync(path).size;
-      if (stable?.path === path && stable.size === size && size > 0) return path;
-      stable = { path, size };
+    const candidates = pickDownload(fresh, own, (guid) => {
+      const owner = guidOwner.get(guid);
+      return owner !== undefined && owner !== tab.id;
+    }, !contested);
+    for (const c of candidates) {
+      const path = join(c.dir, c.name);
+      let size: number;
+      try {
+        size = statSync(path).size;
+      } catch {
+        continue; // gone between the listing and the look
+      }
+      if (sizes.get(path) === size && size > 0) {
+        claimed.add(path);
+        return path;
+      }
+      sizes.set(path, size);
     }
   }
-  throw new Error("Flow started the download but no file arrived in either the tool's folder or ~/Downloads.");
+  throw new Error(
+    contested && !tab.begun.slice(mark.from).length
+      ? "Flow started the download but no file arrived that Chrome said was this tab's, and another tab was downloading at the same time, so a file that may be the other's was left alone. The media is still in Flow: flow_download fetches it again."
+      : "Flow started the download but no file arrived in either the tool's folder or ~/Downloads.",
+  );
+}
+
+// One download: note what is there, press whatever starts it, and wait for this tab's file.
+async function fetchDownload(page: Page, timeoutMs: number, press: () => Promise<void>): Promise<string> {
+  const tab = await useOwnDownloadDir(page);
+  // A file taken earlier has been moved to its final name; forgetting its old path lets a later download that lands
+  // on the same path (the same title again, in ~/Downloads) be seen.
+  for (const path of claimed) if (!existsSync(path)) claimed.delete(path);
+  let done: (() => void) | undefined;
+  if (!tab.begun.length) {
+    const before = turn;
+    turn = new Promise<void>((r) => (done = r));
+    await before;
+  }
+  const token = {};
+  unannounced.add(token);
+  try {
+    const mark = { seen: downloadsNow(), from: tab.begun.length, token };
+    await press();
+    return await waitForDownloadedFile(page, tab, mark, timeoutMs);
+  } finally {
+    unannounced.delete(token);
+    done?.();
+  }
 }
 
 // Flow reveals a tile's controls on a genuine pointer move, so the mouse is driven to the tile itself.
@@ -1030,22 +1218,24 @@ async function downloadOpenCollection(page: Page, timeoutMs: number): Promise<st
   // Flow hides its top bar once the grid is scrolled, and counting the collection scrolls it.
   await scrollToTop(page);
   await pause(page, 600);
-  const before = downloadsNow();
-  // The top bar's own button: in <flow-media-grid-controls> since Flow's agent-centric layout (mapped 2026-12-16; it was
-  // <flow-more-options-menu> before). Every tile in the collection also carries a hidden "More options", and .first()
-  // picked one of those once the collection held 20 (click timed out), so the lookup stays scoped to the top bar.
-  await page
-    .locator("flow-media-grid-controls, flow-more-options-menu")
-    .getByRole("button", { name: "More options", exact: true })
-    .first()
-    .click({ timeout: 8000 });
-  const item = page.getByRole("menuitem", { name: "Download collection" });
-  if (!(await item.waitFor({ state: "visible", timeout: 6000 }).then(() => true, () => false))) {
-    await page.keyboard.press("Escape").catch(() => {});
-    throw new CollectionError('The collection\'s menu has no "Download collection".');
-  }
-  await item.click();
-  const zip = await waitForDownloadedFile(page, before, timeoutMs).catch(() => {
+  const zip = await fetchDownload(page, timeoutMs, async () => {
+    // The top bar's own button: in <flow-media-grid-controls> since Flow's agent-centric layout (mapped 2026-12-16; it
+    // was <flow-more-options-menu> before). Every tile in the collection also carries a hidden "More options", and
+    // .first() picked one of those once the collection held 20 (click timed out), so the lookup stays scoped to the top bar.
+    await page
+      .locator("flow-media-grid-controls, flow-more-options-menu")
+      .getByRole("button", { name: "More options", exact: true })
+      .first()
+      .click({ timeout: 8000 });
+    const item = page.getByRole("menuitem", { name: "Download collection" });
+    if (!(await item.waitFor({ state: "visible", timeout: 6000 }).then(() => true, () => false))) {
+      await page.keyboard.press("Escape").catch(() => {});
+      throw new CollectionError('The collection\'s menu has no "Download collection".');
+    }
+    await item.click();
+  }).catch((err: Error) => {
+    // Only the wait for the file becomes this message; a click that failed keeps its own.
+    if (!/no file arrived/.test(err.message)) throw err;
     throw new CollectionError("Flow was asked for the collection's ZIP but no file arrived.");
   });
   if (extensionOf(zip) !== ".zip") throw new CollectionError(`Flow's collection download was not a ZIP (${extensionOf(zip)}).`);
@@ -1229,30 +1419,30 @@ async function downloadTile(page: Page, target: Locator | TileResolver, targetSt
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const tile = await resolve();
-      const before = downloadsNow();
-      // Flow only shows a tile's toolbar for a real pointer move over it - Playwright's hover() does not trigger it.
-      // The toolbar's "More options" beats a right-click, which can land on the <video> and raise Chrome's own menu.
-      await hoverTile(page, tile, 250);
-      const more = tile.getByRole("button", { name: "More options" });
-      // isVisible() answers at once whatever timeout it is given, so wait for the button itself.
-      if (await more.waitFor({ state: "visible", timeout: 3000 }).then(() => true, () => false)) await more.click();
-      else await tile.click({ button: "right" });
-      const download = page.getByRole("menuitem", { name: "Download", exact: true });
-      if (!(await download.isVisible({ timeout: 8000 }).catch(() => false))) {
-        // Saying what Flow actually offered turns "locator timed out" into something that explains itself next time.
-        const items = await page.locator('[role="menuitem"]').evaluateAll((ms) => ms.map((m) => (m.textContent ?? "").replace(/\s+/g, " ").trim()));
-        throw new Error(items.length ? `Flow's tile menu has no Download item. It offered: ${items.join(" | ")}` : "Flow's tile menu did not open.");
-      }
-      await download.click({ timeout: 10_000 });
-      // Size submenu: "720p Original size" / "1K Original size", or the best upscale the plan allows.
-      const original = page.getByRole("menuitem", { name: /original/i }).first();
-      if (await original.waitFor({ state: "visible", timeout: 3000 }).then(() => true, () => false)) {
-        const upscaled = page.locator('[role="menuitem"]:not([aria-disabled="true"]):not([disabled])').filter({ hasText: /upscaled/i }).first();
-        const wanted = quality === "upscaled" && (await upscaled.isVisible().catch(() => false)) ? upscaled : original;
-        await wanted.click();
-      }
       // Upscales are rendered on demand, so they can take minutes to appear.
-      const file = await waitForDownloadedFile(page, before, quality === "upscaled" ? 600_000 : 180_000);
+      const file = await fetchDownload(page, quality === "upscaled" ? 600_000 : 180_000, async () => {
+        // Flow only shows a tile's toolbar for a real pointer move over it - Playwright's hover() does not trigger it.
+        // The toolbar's "More options" beats a right-click, which can land on the <video> and raise Chrome's own menu.
+        await hoverTile(page, tile, 250);
+        const more = tile.getByRole("button", { name: "More options" });
+        // isVisible() answers at once whatever timeout it is given, so wait for the button itself.
+        if (await more.waitFor({ state: "visible", timeout: 3000 }).then(() => true, () => false)) await more.click();
+        else await tile.click({ button: "right" });
+        const download = page.getByRole("menuitem", { name: "Download", exact: true });
+        if (!(await download.isVisible({ timeout: 8000 }).catch(() => false))) {
+          // Saying what Flow actually offered turns "locator timed out" into something that explains itself next time.
+          const items = await page.locator('[role="menuitem"]').evaluateAll((ms) => ms.map((m) => (m.textContent ?? "").replace(/\s+/g, " ").trim()));
+          throw new Error(items.length ? `Flow's tile menu has no Download item. It offered: ${items.join(" | ")}` : "Flow's tile menu did not open.");
+        }
+        await download.click({ timeout: 10_000 });
+        // Size submenu: "720p Original size" / "1K Original size", or the best upscale the plan allows.
+        const original = page.getByRole("menuitem", { name: /original/i }).first();
+        if (await original.waitFor({ state: "visible", timeout: 3000 }).then(() => true, () => false)) {
+          const upscaled = page.locator('[role="menuitem"]:not([aria-disabled="true"]):not([disabled])').filter({ hasText: /upscaled/i }).first();
+          const wanted = quality === "upscaled" && (await upscaled.isVisible().catch(() => false)) ? upscaled : original;
+          await wanted.click();
+        }
+      });
       const kind = extensionOf(file);
       let saved: string[];
       if (kind === ".zip") saved = unpackTakes(file, targetStem);
@@ -1533,17 +1723,17 @@ async function savePortrait(page: Page, name: string): Promise<string> {
   mkdirSync(dir, { recursive: true });
   const picture = page.getByRole("img", { name: "Generated character image" }).first();
   const button = page.getByRole("button", { name: "Download image", exact: true });
-  const before = downloadsNow();
-  let pressed = false;
-  for (let attempt = 0; attempt < 3 && !pressed; attempt++) {
-    await hoverTile(page, picture);
-    pressed = await button.click({ timeout: 4000 }).then(
-      () => true,
-      () => false,
-    );
-  }
-  if (!pressed) throw new Error("Flow never showed the portrait's Download image button");
-  const file = await waitForDownloadedFile(page, before, 90_000);
+  const file = await fetchDownload(page, 90_000, async () => {
+    let pressed = false;
+    for (let attempt = 0; attempt < 3 && !pressed; attempt++) {
+      await hoverTile(page, picture);
+      pressed = await button.click({ timeout: 4000 }).then(
+        () => true,
+        () => false,
+      );
+    }
+    if (!pressed) throw new Error("Flow never showed the portrait's Download image button");
+  });
   const portrait = join(dir, `${name.replace(/[^\w.-]+/g, "_")}${extensionOf(file)}`);
   renameSync(file, portrait);
   return portrait;
@@ -1708,9 +1898,7 @@ async function downloadScene(page: Page, scene: FlowAsset, targetStem: string): 
   else await tile.click();
   await page.waitForURL(/\/scene\//, { timeout: 30_000 });
   await pause(page, 3000);
-  const before = downloadsNow();
-  await page.getByRole("button", { name: "Download scene", exact: true }).click();
-  const file = await waitForDownloadedFile(page, before, 600_000);
+  const file = await fetchDownload(page, 600_000, () => page.getByRole("button", { name: "Download scene", exact: true }).click());
   const target = `${targetStem}${extensionOf(file)}`;
   renameSync(file, target);
   await page.getByRole("button", { name: "Back button to go to previous page" }).click().catch(() => {});
@@ -1918,7 +2106,7 @@ export async function runEdit(job: Job): Promise<string[]> {
   mkdirSync(s.output_dir, { recursive: true });
   const saved = await downloadMedia(page, fresh[0], join(s.output_dir, s.file_stem), s.download_quality);
   const after = await readCredits(page).catch(() => undefined);
-  if (balance !== undefined && after !== undefined) job.credits = balance - after;
+  measuredCost(job, balance, after);
   return saved;
 }
 
@@ -2480,7 +2668,7 @@ export async function runContinue(job: Job): Promise<string[]> {
     mkdirSync(s.output_dir, { recursive: true });
     const saved = await downloadMedia(page, fresh[0], join(s.output_dir, s.file_stem), s.download_quality);
     const after = await readCredits(page).catch(() => undefined);
-    if (balance !== undefined && after !== undefined) job.credits = balance - after;
+    measuredCost(job, balance, after);
     return saved;
   } finally {
     // Leave the composer the way the rest of the driver expects to find it. Order matters: the session panel has to go
@@ -2655,7 +2843,7 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
     .join(" · ");
   if (!files.length) throw new Error("No image could be generated for any scene. Open the Flow tab to see what Flow reported.");
 
-  if (balance !== undefined && left !== undefined) job.credits = balance - left;
+  measuredCost(job, balance, left);
   return files;
 }
 
@@ -2690,5 +2878,6 @@ export async function createProject(title?: string): Promise<{ id: string; url: 
     await page.waitForTimeout(1200);
   }
   const shown = (await name.inputValue().catch(() => "")) || title || "";
+  if (shown) projectTitles.set(id.toLowerCase(), shown);
   return { id, url: `https://flow.google.com/project/${id}`, title: shown };
 }

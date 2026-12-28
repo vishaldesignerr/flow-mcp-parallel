@@ -1,6 +1,7 @@
-import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import type { Page } from "playwright-core";
 import { z } from "zod";
 import { assemble, voiceTrack } from "./assemble.js";
 import { GEMINI_VOICES, geminiKey, saveGeminiKey, speakWithGemini } from "./gemini.js";
@@ -8,8 +9,9 @@ import { KOKORO_DEFAULT_VOICE, KOKORO_MB, KOKORO_VOICES, kokoroReady, speakWithK
 import { extractFirstFrame, extractFrameAt, extractLastFrame } from "./chain.js";
 import { burnCaptions, captionedName, captionSetup, previewCaptions, transcribe } from "./captions.js";
 import { presenter } from "./presenter.js";
-import { CLASSIC_ASPECTS, IMAGE_ASPECTS, characterLook, createCharacter, createProject, downloadAsset, downloadCollection, trashAsset, editCharacter, getFlowState, listAssets, forgetCharacter, listCharacters, rememberCharacter, runAgentBatch, runContinue, runEdit, runExtend, runGeneration } from "./flow.js";
-import { JobQueue, type Job } from "./queue.js";
+import { HOME_DIR, defaultFlowPage, newFlowTab, pageForProject, projectIdOf, projectRef, withFlowPage } from "./chrome.js";
+import { CLASSIC_ASPECTS, IMAGE_ASPECTS, alongside, characterLook, createCharacter, createProject, downloadAsset, downloadCollection, trashAsset, editCharacter, getFlowState, listAssets, listTabs, forgetCharacter, listCharacters, rememberCharacter, runAgentBatch, runContinue, runEdit, runExtend, runGeneration } from "./flow.js";
+import { DEFAULT_PARALLEL, JobQueue, MAX_PARALLEL, type Job } from "./queue.js";
 import { BIN, COMPUTER, moveToBin } from "./platform.js";
 import { TECHNIQUES, techniqueById } from "./techniques.js";
 
@@ -77,6 +79,15 @@ const sceneSchema = z.object({
     .describe("Continue the previous scene in this call: its last frame becomes this scene's first frame. Not valid on the first scene or together with first_frame."),
 });
 
+// Which Flow project a call works in. Each project has its own Chrome tab, and different projects run side by side.
+const flowProject = z
+  .string()
+  .min(1)
+  .optional()
+  .describe(
+    "The Flow project to work in, when several are open: its id or address, as listed under `tabs` by flow_status or returned by flow_new_project. Each project has its own tab, and jobs in different projects run at the same time. Default: the project in the default Flow tab.",
+  );
+
 // Raw shapes double as MCP input schemas and, wrapped in z.object, as HTTP body validators.
 const captionFields = {
   video: z.string().min(1).describe("Absolute path of the video to caption: any MP4 or MOV on this computer, such as a film made with flow_assemble."),
@@ -132,6 +143,7 @@ export const shapes = {
     // A cap given once for the whole call used to be dropped without a word (unknown key), and every scene ran on the
     // default 25: two "quote only" test clips with max_credits 0 were generated and charged (2026-12-16).
     max_credits: z.number().int().min(0).optional().describe("Safety cap for every scene that does not set its own (default 25). 0 = quote only, nothing is generated."),
+    flow_project: flowProject,
   },
   wait: {
     job_ids: z.array(z.string()).optional().describe("Job ids from a queued call, or the task_id of a call that answered still_working. Default: every queued job."),
@@ -139,7 +151,7 @@ export const shapes = {
   },
   cancel: { job_id: z.string() },
   retry: { job_ids: z.array(z.string()).optional().describe("Jobs to re-queue. Default: every failed job.") },
-  assets: { kind: z.enum(["image", "video", "scene"]).optional() },
+  assets: { kind: z.enum(["image", "video", "scene"]).optional(), flow_project: flowProject },
   download: {
     project: z.string().min(1).describe("Local folder name under the output root."),
     assets: z.array(z.string().min(1)).max(30).default([]).describe("Titles (or title prefixes) from flow_assets, in the order they should be numbered."),
@@ -149,6 +161,7 @@ export const shapes = {
       .min(1)
       .optional()
       .describe("Name of a Flow collection: every image in it comes down in ONE ZIP (originals), each under its own title. Use it to fetch a batch whose download stopped."),
+    flow_project: flowProject,
   },
   assemble: {
     project: z.string().min(1).describe("Same project name used in flow_generate."),
@@ -322,6 +335,7 @@ export const shapes = {
       .array(z.array(z.string()))
       .optional()
       .describe("One list per scene, in scene order: the reference names that scene uses (empty list for none). Without it the agent decides which references fit each scene."),
+    flow_project: flowProject,
   },
   voices: {},
   narrate: {
@@ -349,6 +363,7 @@ export const shapes = {
       .literal(true)
       .describe("Must be true. Flow shows no quote for edits, so max_credits cannot protect you: a 4 s clip cost 20 credits when measured. The real cost is reported on the finished job."),
     download_quality: z.enum(["original", "upscaled"]).optional(),
+    flow_project: flowProject,
   },
   extend: {
     project: z.string().min(1).describe("Local folder for the extended clip."),
@@ -360,6 +375,7 @@ export const shapes = {
     seconds: z.number().int().min(3).max(10).default(8).describe("How many seconds to add, 3 to 10 per extension."),
     max_credits: z.number().int().min(0).default(25).describe("Safety cap: nothing is generated if Flow quotes more than this. 1 credit a second on a 360p clip, 3 on a 720p one: 10 s at 720p is 30, above the default."),
     download_quality: z.enum(["original", "upscaled"]).optional(),
+    flow_project: flowProject,
   },
   continue_shot: {
     project: z.string().min(1).describe("Local folder for the new clip."),
@@ -385,12 +401,13 @@ export const shapes = {
       .boolean()
       .optional()
       .describe("Skip the guard that refuses to run when Flow already holds a fresh-looking continuation of this clip. Only pass it when you have checked the grid and genuinely want another paid take."),
+    flow_project: flowProject,
   },
-  trash: { name: z.string().min(1).describe("Exact title of the item to move to Flow's Trash, as listed by flow_assets.") },
+  trash: { name: z.string().min(1).describe("Exact title of the item to move to Flow's Trash, as listed by flow_assets."), flow_project: flowProject },
   set_key: { key: z.string().min(1).max(200) },
   discard: { path: z.string().min(1).describe("A saved film, still, narration or whole project folder inside the films folder, to move to this computer's bin (Mac Trash, Windows Recycle Bin).") },
   outputs: {},
-  characters: {},
+  characters: { flow_project: flowProject },
   character_edit: {
     name: z.string().min(1).describe("Character to change, as listed by flow_characters."),
     change: z
@@ -409,9 +426,23 @@ export const shapes = {
       .describe(
         "The character's whole description AFTER the change, e.g. the old one with 'navy coat' swapped for 'red coat'. Scenes quote it word for word to hold the design, so a stale colour in it fights the new portrait. Without it, the change is added to the end of the old description.",
       ),
+    flow_project: flowProject,
   },
   new_project: {
     title: z.string().max(80).optional().describe("Name for the new project, e.g. 'Desk lamp UGC ad'. Default: Flow's own date-and-time name."),
+    new_tab: z
+      .boolean()
+      .optional()
+      .describe("true opens the new project in a tab of its own and leaves the other tabs on their projects, so it can be worked on at the same time as them: pass the returned flow_project to the other tools. Default: the default Flow tab moves to the new project."),
+  },
+  parallel: {
+    max_tabs: z
+      .number()
+      .int()
+      .min(1)
+      .max(MAX_PARALLEL)
+      .optional()
+      .describe(`How many Flow projects (tabs) may work at the same time, 1 to ${MAX_PARALLEL}. 1 is one job at a time. Leave it out to read the current setting.`),
   },
   character: {
     name: z.string().min(1).max(60).describe("Character name; scenes then reference it as 'asset:<name>' in reference_images."),
@@ -433,15 +464,20 @@ export const shapes = {
       .describe("With `image`: the person in the picture in words (face, hair, clothes). Every scene's character lock quotes it word for word, so describe only what the picture shows. Without it, an older description saved under the same name is dropped."),
     personality: z.string().max(500).optional().describe("How the character acts; Flow uses it when crafting scenes."),
     voice: z.string().optional().describe("Flow voice name, e.g. 'Charon' (male, informative) or 'Aoede' (female, breezy)."),
+    flow_project: flowProject,
   },
   techniques: { category: z.enum(["camera", "product", "transition", "image"]).optional() },
 };
 
 type Args<K extends keyof typeof shapes> = z.infer<z.ZodObject<(typeof shapes)[K]>>;
 
-export const jobView = ({ id, status, params, files, attempts, credits, progress, note, error, failed_scenes }: Job) => ({
+export const jobView = ({ id, status, params, files, attempts, credits, progress, note, error, failed_scenes, startedAt, finishedAt }: Job) => ({
   id,
   status,
+  flow_project: params.flow_project,
+  // When it started and ended, so jobs that ran side by side in different tabs can be seen to have.
+  started: startedAt,
+  finished: status === "queued" || status === "running" ? undefined : finishedAt,
   project: params.output_dir,
   scene: params.file_stem,
   prompt: params.prompt,
@@ -469,7 +505,8 @@ export interface Core {
   narrate(a: Args<"narrate">): Promise<unknown>;
   new_project(a: Args<"new_project">): Promise<unknown>;
   character(a: Args<"character">): Promise<unknown>;
-  characters(): Promise<unknown>;
+  characters(a: Args<"characters">): Promise<unknown>;
+  parallel(a: Args<"parallel">): Promise<unknown>;
   character_edit(a: Args<"character_edit">): Promise<unknown>;
   edit(a: Args<"edit">): Promise<unknown>;
   extend(a: Args<"extend">): Promise<unknown>;
@@ -505,43 +542,236 @@ export const VOICES = [
   { name: "Iapetus", description: "male, clear, mid-low pitch" },
 ];
 
-const BUSY = "A generation is running in the Flow tab. Wait for it to finish (flow_wait), then retry.";
+// A clip in the newest few that looks like a continuation of `from_asset` already made: the reason to stop, or nothing.
+function echoOf(from_asset: string, assets: { name: string; kind: string }[]): string | undefined {
+  const recent = assets.slice(0, 6).filter((a) => a.kind === "video");
+  const source = from_asset.toLowerCase();
+  const echo = recent.find((a) => {
+    const n = a.name.toLowerCase();
+    return n !== source && !n.startsWith(source) && words(n).some((w) => words(source).includes(w));
+  });
+  if (!echo) return undefined;
+  return (
+    `Flow already holds a recent clip called "${echo.name}", which looks like a continuation of "${from_asset}" that may have just been generated and charged for. ` +
+    `Check it with flow_assets / flow_download before spending again. Pass force: true if you really do want another take.`
+  );
+}
+
+const BUSY = "A job is running in that Flow project's tab. Wait for it to finish (flow_wait), then retry. Other projects' tabs are not affected.";
+
+// How many tabs may work at once: the user's saved choice (flow_parallel), else FLOW_MCP_PARALLEL, else 3.
+const SETTINGS_FILE = join(HOME_DIR, "settings.json");
+const loadSettings = (): { parallel?: number } => {
+  try {
+    return JSON.parse(readFileSync(SETTINGS_FILE, "utf8")) as { parallel?: number };
+  } catch {
+    return {};
+  }
+};
+const clampTabs = (n: unknown): number | undefined => {
+  const v = Math.floor(Number(n));
+  return Number.isFinite(v) && v >= 1 ? Math.min(MAX_PARALLEL, v) : undefined;
+};
 
 export class LocalCore implements Core {
-  private queue: JobQueue = new JobQueue(async (job) => {
-    const { chain_from, reference_from } = job.params;
-    if (reference_from) {
-      const still = this.queue.get(reference_from)?.files.find((f) => /\.(jpe?g|png|webp)$/i.test(f));
-      if (!still) throw new Error(`reference_previous: the previous scene (${reference_from}) produced no image.`);
-      job.params.reference_images = [still, ...(job.params.reference_images ?? [])].slice(0, 3);
-    }
-    // A clip given as the first frame means "carry on from where it ends", so a clip made in an earlier call can be
-    // continued after the user has looked at it.
-    const ff = job.params.first_frame;
-    if (ff && !ff.startsWith("asset:") && /\.(mp4|webm|mov)$/i.test(ff))
-      job.params.first_frame = job.params.first_frame_at !== undefined ? await extractFrameAt(ff, job.params.first_frame_at) : await extractLastFrame(ff);
-    // And a clip given as the last frame means "end where it begins": with both, a middle clip can be redone without
-    // touching the clips on either side.
-    const lf = job.params.last_frame;
-    if (lf && !lf.startsWith("asset:") && /\.(mp4|webm|mov)$/i.test(lf)) job.params.last_frame = await extractFirstFrame(lf);
-    if (chain_from) {
-      const clip = this.queue.get(chain_from)?.files.find((f) => /\.(mp4|webm|mov)$/i.test(f));
-      if (!clip) throw new Error(`chain_previous: the previous scene (${chain_from}) produced no video, so this scene was skipped.`);
-      job.params.first_frame = await extractLastFrame(clip);
-    }
-    if (job.params.continue_from) return runContinue(job);
-    if (job.params.agent_scenes) return runAgentBatch(job);
-    if (job.params.edit_asset) return runEdit(job);
-    if (job.params.extend_asset) return runExtend(job);
-    return runGeneration(job);
-  });
+  private settings = loadSettings();
+  private maxTabs = () => clampTabs(this.settings.parallel) ?? clampTabs(process.env.FLOW_MCP_PARALLEL) ?? DEFAULT_PARALLEL;
 
-  async status({ detailed }: Args<"status">) {
-    const flow = await getFlowState(detailed && !this.queue.busy);
-    return { flow, pacing: this.queue.pausedReason, output_root: OUTPUT_ROOT, jobs: this.queue.list().map(jobView) };
+  // The lane of the default tab, for the rare job queued without a project. Asked once per second at most: the queue
+  // asks for every waiting job on every pass. A Chrome that cannot be reached is not asked again for ten seconds - each
+  // try starts Chrome and waits for it, and several waiting jobs used to mean several tries in a row.
+  private defaultLane: { at: number; lane: string; failed: boolean } | undefined;
+  private async laneOfDefaultTab(): Promise<string> {
+    const known = this.defaultLane;
+    if (known && Date.now() - known.at < (known.failed ? 10_000 : 1000)) return known.lane;
+    const lane = await defaultFlowPage().then((p) => projectIdOf(p.url()) ?? "", () => undefined);
+    this.defaultLane = { at: Date.now(), lane: lane ?? "", failed: lane === undefined };
+    return lane ?? "";
   }
 
-  async generate({ project, scenes, max_credits }: Args<"generate">) {
+  private queue: JobQueue = new JobQueue(
+    async (job) => {
+      const { chain_from, reference_from } = job.params;
+      if (reference_from) {
+        const still = this.queue.get(reference_from)?.files.find((f) => /\.(jpe?g|png|webp)$/i.test(f));
+        if (!still) throw new Error(`reference_previous: the previous scene (${reference_from}) produced no image.`);
+        job.params.reference_images = [still, ...(job.params.reference_images ?? []).filter((r) => r !== still)].slice(0, 3);
+      }
+      // A clip given as the first frame means "carry on from where it ends", so a clip made in an earlier call can be
+      // continued after the user has looked at it.
+      const ff = job.params.first_frame;
+      if (ff && !ff.startsWith("asset:") && /\.(mp4|webm|mov)$/i.test(ff))
+        job.params.first_frame = job.params.first_frame_at !== undefined ? await extractFrameAt(ff, job.params.first_frame_at) : await extractLastFrame(ff);
+      // And a clip given as the last frame means "end where it begins": with both, a middle clip can be redone without
+      // touching the clips on either side.
+      const lf = job.params.last_frame;
+      if (lf && !lf.startsWith("asset:") && /\.(mp4|webm|mov)$/i.test(lf)) job.params.last_frame = await extractFirstFrame(lf);
+      if (chain_from) {
+        const clip = this.queue.get(chain_from)?.files.find((f) => /\.(mp4|webm|mov)$/i.test(f));
+        if (!clip) throw new Error(`chain_previous: the previous scene (${chain_from}) produced no video, so this scene was skipped.`);
+        job.params.first_frame = await extractLastFrame(clip);
+      }
+      // The job's own tab: the one holding its project (opened if no tab has it), or the default tab. Everything the
+      // runner does goes to that tab and no other, for as long as it runs.
+      return this.onProjectTab(job.params.flow_project, true, () =>
+        alongside(job, async () => {
+          if (job.params.continue_from) {
+            if (job.params.continue_guard) {
+              const echo = echoOf(job.params.continue_from, await listAssets());
+              if (echo) throw new Error(echo);
+            }
+            return runContinue(job);
+          }
+          if (job.params.agent_scenes) return runAgentBatch(job);
+          if (job.params.edit_asset) return runEdit(job);
+          if (job.params.extend_asset) return runExtend(job);
+          return runGeneration(job);
+        }),
+      ).catch((err: Error) => {
+        // With a tab per project a tab can be closed under its job. Say so, instead of Playwright's own words.
+        if (!/Target page, context or browser has been closed/i.test(err?.message ?? "")) throw err;
+        throw new Error(
+          "The Flow tab this job was working in was closed (or Chrome quit) while it ran. Look at the project in Flow before running it again: a generation that had already started may still finish there, and be charged.",
+        );
+      });
+    },
+    {
+      concurrency: () => this.maxTabs(),
+      lane: (job) => job.params.flow_project ?? this.laneOfDefaultTab(),
+      // Agent mode's "generate without asking" switch and image defaults save by themselves and are put back when the
+      // job ends; whether Flow keeps them per project or per account is not known, so two agent-mode jobs never overlap.
+      exclusive: (job) => (job.params.agent_scenes || job.params.continue_from ? "agent" : undefined),
+      waitsFor: (job) => [job.params.chain_from, job.params.reference_from].filter((id): id is string => Boolean(id)),
+    },
+  );
+
+  // The project a new job is tied to: the one named, else the one the default tab shows right now. Fixed when the job is
+  // queued, so a job never follows the default tab to another project while it waits. If Chrome cannot be asked within
+  // a few seconds (it is still starting), the call does not wait for it: the job stays untied and takes the default tab
+  // when it starts, as before.
+  private async pin(flow_project: string | undefined): Promise<string | undefined> {
+    if (flow_project) return projectRef(flow_project);
+    const asked = defaultFlowPage().then((p) => projectIdOf(p.url()), () => undefined);
+    const late = new Promise<undefined>((done) => {
+      const timer = setTimeout(() => done(undefined), 8000);
+      timer.unref?.();
+    });
+    return Promise.race([asked, late]);
+  }
+
+  // ONE THING AT A TIME PER TAB. The queue keeps jobs apart by lane (a project id), but what must never be shared is a
+  // tab: the default tab can change project (flow_new_project), and a job queued without a project takes whatever the
+  // default tab shows when it starts. So everything that drives a tab - a job or a tool call - takes that tab's turn.
+  private tabTurns = new WeakMap<Page, Promise<unknown>>();
+  private jobTabs = new Set<Page>();
+  private toolTabs = new Map<Page, number>();
+  private inTurn<T>(page: Page, work: () => Promise<T>): Promise<T> {
+    const before = this.tabTurns.get(page) ?? Promise.resolve();
+    const mine = before.then(work);
+    this.tabTurns.set(page, mine.catch(() => {}));
+    return mine;
+  }
+
+  // Runs `work` in the tab of the named project (the default tab when none is named), once that tab is free.
+  private async onProjectTab<T>(id: string | undefined, asJob: boolean, work: () => Promise<T>): Promise<T> {
+    const moved = Symbol("moved");
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const page = await pageForProject(id);
+      const out = await this.inTurn(page, async () => {
+        // The wait for the turn can outlast the tab's stay in this project (flow_new_project moved it on while we
+        // waited): it is then no longer this work's tab, and the project gets a tab of its own.
+        if (id && projectIdOf(page.url()) !== id) return moved;
+        if (asJob) this.jobTabs.add(page);
+        try {
+          return await withFlowPage(page, work);
+        } finally {
+          if (asJob) this.jobTabs.delete(page);
+        }
+      });
+      if (out !== moved) return out as T;
+    }
+    throw new Error(`The tab for Flow project ${id} kept moving to another project, so nothing was done. Try again.`);
+  }
+
+  // Runs something that drives a project's tab outside the queue (a listing, a download, a character). It refuses while
+  // a job is driving that tab, keeps the queue from starting one there until it is done, and takes its turn behind any
+  // other such call on the same tab. Other projects' tabs carry on.
+  private async onTab<T>(flow_project: string | undefined, work: () => Promise<T>): Promise<T> {
+    const id = flow_project ? projectRef(flow_project) : undefined;
+    const page = await pageForProject(id);
+    const lane = projectIdOf(page.url()) ?? "";
+    if (this.queue.runningIn(lane) || this.jobTabs.has(page)) throw new Error(BUSY);
+    const release = this.queue.hold(lane);
+    this.toolTabs.set(page, (this.toolTabs.get(page) ?? 0) + 1);
+    try {
+      return await this.onProjectTab(id, false, work);
+    } finally {
+      const left = (this.toolTabs.get(page) ?? 1) - 1;
+      if (left > 0) this.toolTabs.set(page, left);
+      else this.toolTabs.delete(page);
+      release();
+    }
+  }
+
+  async status({ detailed }: Args<"status">) {
+    // The balance readout opens the account panel in the default tab, so it is only made when nothing is driving that
+    // tab, takes the tab's turn like any other call, and the queue starts nothing there while the panel is open.
+    const page = await defaultFlowPage();
+    const lane = projectIdOf(page.url()) ?? "";
+    const idle = !this.queue.runningIn(lane) && !this.jobTabs.has(page) && !this.toolTabs.has(page);
+    let flow;
+    if (detailed && idle) {
+      const release = this.queue.hold(lane);
+      try {
+        flow = await this.inTurn(page, () => withFlowPage(page, () => getFlowState(true)));
+      } finally {
+        release();
+      }
+    } else flow = await withFlowPage(page, () => getFlowState(false));
+    // Projects are open, just not in the default tab (it sits on Flow's home page): that is not "nothing to work in".
+    const elsewhere = flow.signedIn && !flow.inProject;
+    const tabs = await listTabs().then(
+      (all) =>
+        all.map(({ flow_project, title, url, default: first }) => ({
+          flow_project,
+          title,
+          url,
+          default: first || undefined,
+          working: flow_project && this.queue.runningIn(flow_project) ? true : undefined,
+        })),
+      () => [],
+    );
+    if (elsewhere && tabs.some((t) => t.flow_project)) {
+      flow.hint = "The default Flow tab has no project open, but other tabs do (see `tabs`). Name one with flow_project, or open a project in the default tab.";
+    }
+    return {
+      flow,
+      tabs,
+      parallel: { max_tabs: this.maxTabs(), note: "Jobs in different Flow projects run at the same time, one tab each; jobs in one project run in order. flow_parallel changes how many tabs may work at once." },
+      pacing: this.queue.pausedReason,
+      output_root: OUTPUT_ROOT,
+      jobs: this.queue.list().map(jobView),
+    };
+  }
+
+  async parallel({ max_tabs }: Args<"parallel">) {
+    if (max_tabs !== undefined) {
+      this.settings = { ...loadSettings(), parallel: max_tabs };
+      mkdirSync(HOME_DIR, { recursive: true });
+      writeFileSync(SETTINGS_FILE, JSON.stringify(this.settings, null, 2));
+      this.queue.kick();
+    }
+    const n = this.maxTabs();
+    return {
+      max_tabs: n,
+      note:
+        n === 1
+          ? "One job at a time, with a pause between jobs."
+          : `Up to ${n} Flow projects work at the same time, one tab each. Jobs inside one project still run in order, so give each piece of work its own flow_project to run them side by side.`,
+    };
+  }
+
+  async generate({ project, scenes, max_credits, flow_project }: Args<"generate">) {
     const invalid = scenes.findIndex((s, i) => s.chain_previous && (i === 0 || s.first_frame || s.type === "image"));
     if (invalid >= 0) {
       throw new Error(`Scene ${invalid + 1}: chain_previous needs a preceding video scene in the same call and cannot be combined with first_frame.`);
@@ -559,6 +789,7 @@ export class LocalCore implements Core {
     const unknown = scenes.find((s) => s.technique && !techniqueById(s.technique));
     if (unknown) throw new Error(`Unknown technique "${unknown.technique}". Call flow_techniques for valid ids.`);
 
+    const pinned = await this.pin(flow_project);
     const output_dir = projectDir(project);
     // Continue numbering after whatever is already on disk or queued, so reruns never overwrite earlier scenes.
     const onDisk = existsSync(output_dir) ? readdirSync(output_dir).map((f) => Number(f.match(/^scene-(\d+)/)?.[1] ?? 0)) : [];
@@ -598,12 +829,13 @@ export class LocalCore implements Core {
           prompt: `${textFirst}${scene.prompt.trim().replace(/\.?$/, ".")}${phrase ? ` ${phrase}` : ""}${lock}${inherit}${textLast}`,
           chain_from: chain_previous ? jobs[i - 1].id : undefined,
           reference_from: reference_previous ? jobs[i - 1].id : undefined,
+          flow_project: pinned,
           output_dir,
           file_stem: `scene-${String(offset + i + 1).padStart(2, "0")}`,
         }),
       );
     }
-    return { output_dir, jobs: jobs.map(jobView) };
+    return { output_dir, flow_project: pinned, jobs: jobs.map(jobView) };
   }
 
   async wait({ job_ids, timeout_seconds }: Args<"wait">) {
@@ -658,28 +890,36 @@ export class LocalCore implements Core {
     return { jobs: jobs.map(jobView) };
   }
 
-  async assets({ kind }: Args<"assets">) {
-    if (this.queue.busy) throw new Error(BUSY);
-    return (await listAssets()).filter((a) => !kind || a.kind === kind).map(({ name, kind }) => ({ name, kind }));
+  async assets({ kind, flow_project }: Args<"assets">) {
+    return this.onTab(flow_project, async () => (await listAssets()).filter((a) => !kind || a.kind === kind).map(({ name, kind }) => ({ name, kind })));
   }
 
-  async download({ project, assets, quality, collection }: Args<"download">) {
-    if (this.queue.busy) throw new Error(BUSY);
+  async download({ project, assets, quality, collection, flow_project }: Args<"download">) {
     if (!assets.length && !collection) throw new Error("Name the assets to download, or a collection.");
-    const dir = projectDir(project);
-    mkdirSync(dir, { recursive: true });
-    const files: string[] = collection ? await downloadCollection(collection, dir) : [];
-    // Numbering from 1 every call overwrote clips fetched earlier - it destroyed a finished shot once. Carry on from
-    // the highest clip-NN already on disk instead.
-    let next = Math.max(0, ...readdirSync(dir).map((f) => Number(f.match(/^clip-(\d+)/)?.[1] ?? 0))) + 1;
-    for (const name of assets) {
-      try {
-        files.push(...(await downloadAsset(name, join(dir, `clip-${String(next++).padStart(2, "0")}`), quality)));
-      } catch (err) {
-        throw new Error(`${err instanceof Error ? err.message : err} (downloaded so far: ${files.length})`);
+    return this.onTab(flow_project, async () => {
+      const dir = projectDir(project);
+      mkdirSync(dir, { recursive: true });
+      const files: string[] = collection ? await downloadCollection(collection, dir) : [];
+      for (const name of assets) {
+        try {
+          files.push(...(await downloadAsset(name, this.nextClip(dir), quality)));
+        } catch (err) {
+          throw new Error(`${err instanceof Error ? err.message : err} (downloaded so far: ${files.length})`);
+        }
       }
-    }
-    return { dir, files };
+      return { dir, files };
+    });
+  }
+
+  // Numbering from 1 every call overwrote clips fetched earlier - it destroyed a finished shot once. So it carries on
+  // from the highest clip-NN on disk; and since two projects can now download into one folder at the same moment, a
+  // number is handed out once and never again, whether or not its file has arrived yet.
+  private issued = new Map<string, number>();
+  private nextClip(dir: string): string {
+    const onDisk = Math.max(0, ...readdirSync(dir).map((f) => Number(f.match(/^clip-(\d+)/)?.[1] ?? 0)));
+    const n = Math.max(onDisk, this.issued.get(dir) ?? 0) + 1;
+    this.issued.set(dir, n);
+    return join(dir, `clip-${String(n).padStart(2, "0")}`);
   }
 
   async assemble({ project, voice_lines, ...rest }: Args<"assemble">) {
@@ -722,7 +962,7 @@ export class LocalCore implements Core {
     return `${prefix}-${String(Math.max(0, ...onDisk, ...queued) + 1).padStart(2, "0")}`;
   }
 
-  async agent({ project, scenes, aspect_ratio, download_quality, references, scene_references }: Args<"agent">) {
+  async agent({ project, scenes, aspect_ratio, download_quality, references, scene_references, flow_project }: Args<"agent">) {
     const output_dir = projectDir(project);
     if (scene_references && scene_references.length !== scenes.length) {
       throw new Error(`scene_references has ${scene_references.length} entries for ${scenes.length} scenes; give one list per scene (empty for none).`);
@@ -733,7 +973,9 @@ export class LocalCore implements Core {
     for (const r of references ?? []) {
       if (!r.image.startsWith("asset:") && !existsSync(r.image)) throw new Error(`Reference image not found: ${r.image}`);
     }
+    const pinned = await this.pin(flow_project);
     const job = this.queue.add({
+      flow_project: pinned,
       agent_refs: references?.length ? references : undefined,
       agent_scene_refs: references?.length ? scene_references : undefined,
       prompt: `Agent batch: ${scenes.length} images`,
@@ -745,45 +987,46 @@ export class LocalCore implements Core {
       output_dir,
       file_stem: this.nextStem(output_dir, "scene"),
     });
-    return { output_dir, jobs: [jobView(job)] };
+    return { output_dir, flow_project: pinned, jobs: [jobView(job)] };
   }
 
-  async edit({ project, asset, prompt, download_quality }: Args<"edit">) {
+  async edit({ project, asset, prompt, download_quality, flow_project }: Args<"edit">) {
     const output_dir = projectDir(project);
-    const job = this.queue.add({ prompt, type: "video", max_credits: 0, edit_asset: asset, download_quality, output_dir, file_stem: this.nextStem(output_dir, "edit") });
-    return { output_dir, jobs: [jobView(job)] };
+    const pinned = await this.pin(flow_project);
+    const job = this.queue.add({ prompt, type: "video", max_credits: 0, edit_asset: asset, download_quality, flow_project: pinned, output_dir, file_stem: this.nextStem(output_dir, "edit") });
+    return { output_dir, flow_project: pinned, jobs: [jobView(job)] };
   }
 
   // Lengthens a clip with Flow's own Extend, which continues it seamlessly in the same tile. The prompt is framed the way
   // that worked in the user's own tests: "Continue the scene seamlessly for N seconds ... Keep the same ... style".
-  async extend({ project, asset, prompt, seconds, max_credits, download_quality }: Args<"extend">) {
+  async extend({ project, asset, prompt, seconds, max_credits, download_quality, flow_project }: Args<"extend">) {
     const output_dir = projectDir(project);
+    const pinned = await this.pin(flow_project);
     const body = prompt.trim().replace(/\.?$/, ".");
     const opening = /^\s*continue\b/i.test(body) ? "" : `Continue the scene seamlessly for ${seconds} seconds, picking up exactly where the clip ends. `;
     const keep = /\b(keep|maintain)\b[^.]*\b(same|style|look)\b/i.test(body) ? "" : " Keep the same characters, look, style, lighting and camera as the clip so far.";
     const text = `NO SUBTITLES, NO CAPTIONS, NO TEXT OF ANY KIND ON SCREEN. ${opening}${body}${keep} NO TEXT ON SCREEN: never add subtitles, captions, titles, speech transcripts, words or letters anywhere in the picture, at any moment; any speech is heard only, never written.`;
-    const job = this.queue.add({ prompt: text, type: "video", max_credits, duration: seconds, extend_asset: asset, download_quality, output_dir, file_stem: this.nextStem(output_dir, "extend") });
-    return { output_dir, jobs: [jobView(job)] };
+    const job = this.queue.add({ prompt: text, type: "video", max_credits, duration: seconds, extend_asset: asset, download_quality, flow_project: pinned, output_dir, file_stem: this.nextStem(output_dir, "extend") });
+    return { output_dir, flow_project: pinned, jobs: [jobView(job)] };
   }
 
   // Flow's composer takes a start frame OR a character, never both; agent mode takes both, so this goes that way.
-  async continue_shot({ project, from_asset, prompt, attach, aspect_ratio, mode, download_quality, force }: Args<"continue_shot">) {
+  async continue_shot({ project, from_asset, prompt, attach, aspect_ratio, mode, download_quality, force, flow_project }: Args<"continue_shot">) {
+    const pinned = await this.pin(flow_project);
     // A lost queue entry is not proof that nothing ran: when the owner process is replaced mid-job the job vanishes
     // while Flow carries on and charges for it. Re-running then spends twice, which is exactly what happened on
     // 2026-09-20. Flow's own grid is the only honest record, so ask it before starting another paid generation.
+    // The look goes through the project's own tab and takes its turn there (it used to drive the tab unguarded, even
+    // in the middle of a running job). When that tab is working, the look is made when this job starts instead.
+    let guard = false;
     if (!force) {
-      const recent = (await listAssets()).slice(0, 6).filter((a) => a.kind === "video");
-      const source = from_asset.toLowerCase();
-      const echo = recent.find((a) => {
-        const n = a.name.toLowerCase();
-        return n !== source && !n.startsWith(source) && words(n).some((w) => words(source).includes(w));
+      const assets = await this.onTab(pinned, () => listAssets()).catch((err: Error) => {
+        if (err.message !== BUSY) throw err;
+        guard = true;
+        return [];
       });
-      if (echo) {
-        throw new Error(
-          `Flow already holds a recent clip called "${echo.name}", which looks like a continuation of "${from_asset}" that may have just been generated and charged for. ` +
-            `Check it with flow_assets / flow_download before spending again. Pass force: true if you really do want another take.`,
-        );
-      }
+      const echo = echoOf(from_asset, assets);
+      if (echo) throw new Error(echo);
     }
     const output_dir = projectDir(project);
     const job = this.queue.add({
@@ -791,14 +1034,16 @@ export class LocalCore implements Core {
       type: "video",
       max_credits: 0,
       continue_from: from_asset,
+      continue_guard: guard || undefined,
       attach,
       continue_mode: mode,
       aspect_ratio,
       download_quality,
+      flow_project: pinned,
       output_dir,
       file_stem: this.nextStem(output_dir, "shot"),
     });
-    return { output_dir, jobs: [jobView(job)] };
+    return { output_dir, flow_project: pinned, jobs: [jobView(job)] };
   }
 
   // Moves a file or a project folder from the films folder to the system's bin - recoverable from there, never
@@ -812,43 +1057,58 @@ export class LocalCore implements Core {
     return { trashed: target, to: moveToBin(target), bin: BIN };
   }
 
-  async trash({ name }: Args<"trash">) {
-    if (this.queue.busy) throw new Error(BUSY);
-    return trashAsset(name);
+  async trash({ name, flow_project }: Args<"trash">) {
+    return this.onTab(flow_project, () => trashAsset(name));
   }
 
-  async new_project({ title }: Args<"new_project">) {
-    if (this.queue.busy) throw new Error(BUSY);
-    const made = await createProject(title);
-    return { ...made, note: "The Flow window now has this empty project open; every generation goes into it. Characters belong to a project, so make them again here." };
+  async new_project({ title, new_tab }: Args<"new_project">) {
+    if (new_tab) {
+      // Its own tab, so the projects already open keep theirs and can go on working (2026-12-28).
+      const page = await newFlowTab();
+      const made = await withFlowPage(page, () => createProject(title));
+      return {
+        ...made,
+        flow_project: made.id,
+        note: `This project is open in a tab of its own; the other tabs keep their projects. Pass flow_project "${made.id}" to work in it: it runs at the same time as the others. Characters belong to a project, so make them again here.`,
+      };
+    }
+    return this.onTab(undefined, async () => {
+      const made = await createProject(title);
+      return {
+        ...made,
+        flow_project: made.id,
+        note: "The default Flow tab now has this empty project open; work that names no flow_project goes into it. Jobs already queued stay with the project they were queued for. Characters belong to a project, so make them again here.",
+      };
+    });
   }
 
   async character(a: Args<"character">) {
-    if (this.queue.busy) throw new Error(BUSY);
     if (!a.image && !a.describe) throw new Error("Pass either `describe` (Flow draws the portrait) or `image`.");
-    const made = await createCharacter(a);
-    // Every scene quotes the saved description in its character lock, so a character made from a picture must not
-    // inherit an older description saved under the same name: it described someone else (a "Maya" with a ponytail and
-    // a mustard sweater, when the new picture showed loose hair and a grey tee).
-    if (a.describe) rememberCharacter(a.name, a.describe);
-    else if (a.look) rememberCharacter(a.name, a.look);
-    else forgetCharacter(a.name);
-    return { ...made, use_as: `asset:${a.name}` };
+    return this.onTab(a.flow_project, async () => {
+      const made = await createCharacter(a);
+      // Every scene quotes the saved description in its character lock, so a character made from a picture must not
+      // inherit an older description saved under the same name: it described someone else (a "Maya" with a ponytail and
+      // a mustard sweater, when the new picture showed loose hair and a grey tee).
+      if (a.describe) rememberCharacter(a.name, a.describe);
+      else if (a.look) rememberCharacter(a.name, a.look);
+      else forgetCharacter(a.name);
+      return { ...made, use_as: `asset:${a.name}` };
+    });
   }
 
-  async character_edit({ name, change, look }: Args<"character_edit">) {
-    if (this.queue.busy) throw new Error(BUSY);
-    const out = await editCharacter(name, change);
-    // Every scene that references the character quotes this description in its character lock, so it has to describe
-    // the NEW look - "deep navy coat" left in it would argue with a portrait whose coat is now red.
-    if (look) rememberCharacter(name, look);
-    else if (change) rememberCharacter(name, `${characterLook(name) ?? ""} Changed since, and this wins over anything above: ${change.replace(/[.\s]+$/, "")}`.trim());
-    return { ...out, use_as: `asset:${name}` };
+  async character_edit({ name, change, look, flow_project }: Args<"character_edit">) {
+    return this.onTab(flow_project, async () => {
+      const out = await editCharacter(name, change);
+      // Every scene that references the character quotes this description in its character lock, so it has to describe
+      // the NEW look - "deep navy coat" left in it would argue with a portrait whose coat is now red.
+      if (look) rememberCharacter(name, look);
+      else if (change) rememberCharacter(name, `${characterLook(name) ?? ""} Changed since, and this wins over anything above: ${change.replace(/[.\s]+$/, "")}`.trim());
+      return { ...out, use_as: `asset:${name}` };
+    });
   }
 
-  async characters() {
-    if (this.queue.busy) throw new Error(BUSY);
-    return (await listCharacters()).map((name) => ({ name, use_as: `asset:${name}` }));
+  async characters({ flow_project }: Args<"characters"> = {}) {
+    return this.onTab(flow_project, async () => (await listCharacters()).map((name) => ({ name, use_as: `asset:${name}` })));
   }
 
   // Panel only: deliberately NOT registered as an MCP tool, so a key typed into Flow Studio never reaches Claude.

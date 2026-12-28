@@ -1,5 +1,10 @@
 # flow-mcp
 
+> **This is a fork of [GTAI-1/flow-mcp](https://github.com/GTAI-1/flow-mcp) with one addition:** it works on several
+> Flow projects at the same time, one Chrome tab per project, instead of one job at a time. See
+> [Working on several projects at once](#working-on-several-projects-at-once). Everything else is the original
+> project's work, shared under its ISC licence.
+
 Drive **Google Flow** (flow.google.com) from Claude, Codex or any other MCP app, or from a local control
 panel, using Flow's own credits (free with any Google account: 50 a day), not the pay-per-use video API.
 
@@ -37,7 +42,7 @@ headless or asleep mid-run.
 ## Install
 
 ```bash
-git clone https://github.com/GTAI-1/flow-mcp.git
+git clone https://github.com/vishaldesignerr/flow-mcp-parallel.git flow-mcp
 cd flow-mcp
 npm install
 npm run build
@@ -189,7 +194,9 @@ agree on what is running. That API listens on 127.0.0.1 only and needs a per-run
 
 | Tool | Purpose |
 |---|---|
-| `flow_status` | Session state (signed in, project open, plan, credits left), queue, pacing, prompt playbook |
+| `flow_status` | Session state (signed in, project open, plan, credits left), the Flow projects open in tabs, queue, pacing, prompt playbook |
+| `flow_parallel` | Read or set how many Flow projects (tabs) may work at the same time, 1 to 8 (3 unless changed) |
+| `flow_new_project` | Create an empty Flow project, optionally named; with `new_tab` it opens in a tab of its own so the projects already open keep working |
 | `flow_generate` | Queue scenes: prompt, image or video, model, aspect, duration, resolution, variants, first/last frame, reference images, `max_credits` cap |
 | `flow_wait` | Wait for jobs, or for the task id of a slow call; returns file paths and results. Answers within about 40 s, so call again until `finished` is true |
 | `flow_cancel` | Cancel a job that has not started |
@@ -237,8 +244,11 @@ key → Save key**. It's checked with Google before it's saved, and stored only 
 
 ## Behaviour and settings
 
-- One generation at a time, with a random 25–70 second pause between them. The page carries an
-  invisible reCAPTCHA; this drives the real interface at human pace and does nothing to evade it.
+- Several videos at once, one Chrome tab per Flow project. Jobs in different Flow projects run at the
+  same time, each in its own tab (three tabs at once unless you change it, up to eight); jobs inside one
+  project still run one at a time, in order, with a random 25–70 second pause between them. Starts in
+  different tabs are spaced a few seconds apart. The page carries an invisible reCAPTCHA; this drives the
+  real interface at human pace and does nothing to evade it. See "Working on several projects at once" below.
 - Before each generation the server reads Flow's own credit quote and skips the scene if it exceeds
   `max_credits` (default 25). A `max_credits` given once for the whole call applies to every scene that sets none.
 - Both Flow layouts work: the classic one (a Flow Agent switch in the prompt box) and Google's new Flow Agent layout
@@ -249,7 +259,43 @@ key → Save key**. It's checked with Google before it's saved, and stored only 
   language setting is never changed, and prompts can be written in any language.
 - Environment variables: `GEMINI_API_KEY`, `FLOW_MCP_PORT` (8787), `FLOW_MCP_OUTPUT`,
   `FLOW_MCP_HOME`, `FLOW_MCP_CDP_PORT` (9333), `FLOW_MCP_CHROME`, `FLOW_MCP_PAUSE_MIN_S`,
-  `FLOW_MCP_PAUSE_MAX_S`.
+  `FLOW_MCP_PAUSE_MAX_S` (the pause between two jobs in one project, 25 and 70), `FLOW_MCP_STAGGER_MIN_S`,
+  `FLOW_MCP_STAGGER_MAX_S` (the gap between two starts in different tabs, 6 and 15), `FLOW_MCP_PARALLEL`
+  (tabs at once, 3; a number set with `flow_parallel` wins and is remembered).
+
+### Working on several projects at once
+
+Each Flow project has its own tab in the Flow Chrome window, the way you would open them by hand, and
+the tabs work side by side:
+
+1. Have the projects open in tabs. Open them yourself in the Flow Chrome window, or ask for a new one
+   ("start a new Flow project in its own tab"), which calls `flow_new_project` with `new_tab`.
+2. `flow_status` lists the open projects under `tabs`, each with its `flow_project` id and name.
+3. Say which project each piece of work is for ("make the lamp ad in the Lamp project and the tea ad in
+   the Tea project, at the same time"). Every tool that drives Flow takes `flow_project`:
+   `flow_generate`, `flow_edit`, `flow_extend`, `flow_continue`, `flow_agent_images`, `flow_assets`,
+   `flow_download`, `flow_trash` and the character tools. A call that names none goes to the default tab,
+   the one `flow_status` marks `default`.
+4. `flow_parallel` sets how many tabs may work at once (1 to 8). 1 is the old one-at-a-time behaviour.
+
+What to expect:
+
+- Scenes of one video stay in one project and run in order, so chaining and scene numbers work as before.
+  It is different projects that run together.
+- A job is tied to its project when it is queued. If the project's tab has been closed or moved to
+  another project by the time the job starts, a tab is opened for it. The tools never close a tab of yours.
+- The default tab is the first Flow tab with a project open when the tools start, and it stays the default
+  wherever it goes. With several projects open, name the one you mean rather than relying on it.
+- New tabs open in the background and nothing is brought to the front, so the window does not jump at you.
+- Listings, downloads and character tools are refused only for a project whose tab is in the middle of a
+  job; the other projects answer. One thing drives a tab at a time: a job, or one of these calls.
+- Two jobs that use Flow's agent (`flow_agent_images`, `flow_continue`) never run together, because they
+  change the agent's settings; they can run alongside ordinary generations and edits in other tabs.
+- An edit, a continued shot and an agent batch have no quote, so their cost is read off your balance
+  before and after. When other tabs were spending meanwhile, the job's note says the figure may include
+  theirs. Quoted costs (generations, Extend) are always the job's own.
+- Not done: running several jobs of the SAME project at once. In one project's grid a job recognises its
+  result as "the new tile", which stops being true when two jobs overlap there.
 
 ## If something goes wrong
 
