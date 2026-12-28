@@ -12,7 +12,7 @@ const role = await startServer(local);
 const core: Core = role === "client" ? new RemoteCore() : local;
 const studio = role === "none" ? undefined : `http://127.0.0.1:${PORT}`;
 
-const server = new McpServer({ name: "flow-mcp", version: "0.2.0" });
+const server = new McpServer({ name: "flow-mcp", version: "0.3.0" });
 
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
 const reply = async (work: Promise<unknown>, extra: object = {}): Promise<ToolResult> => {
@@ -89,7 +89,7 @@ server.registerTool(
   {
     title: "Flow status",
     description:
-      "Check the Flow Chrome session (signed in, project open, plan, credits left) and the generation queue. Call this first; it says what the user must fix before generating, and returns the prompt playbook.",
+      "Check the Flow Chrome session (signed in, project open, plan, credits left), the Flow projects open in tabs (`tabs`: each with the flow_project id the other tools take) and the generation queue. Call this first; it says what the user must fix before generating, and returns the prompt playbook.",
     inputSchema: shapes.status,
     annotations: { readOnlyHint: true, openWorldHint: true },
   },
@@ -101,7 +101,7 @@ server.registerTool(
   {
     title: "Queue Flow generations",
     description:
-      "Queue one clip or image per scene in the open Flow project. Runs one at a time with human-like pauses and spends the user's Google AI credits (per video, at 720p: Omni 1.2 Flash 3 a second up to 10 s and 6 a second after, so 30 for 10 s and 60 for 15 s; at 360p a third of that; Veo 3.1 Lite 5-10 for 8 s depending on the plan; images 0). Each scene is checked against max_credits using Flow's own quote before anything is spent. Returns job ids immediately; use flow_wait for results.",
+      "Queue one clip or image per scene in a Flow project: the one named by flow_project, else the one in the default Flow tab. Scenes in one project run in order, one at a time, with human-like pauses; different Flow projects run at the same time, each in its own tab, so to work on several videos at once call this once per project with its flow_project. Spends the user's Google AI credits (per video, at 720p: Omni 1.2 Flash 3 a second up to 10 s and 6 a second after, so 30 for 10 s and 60 for 15 s; at 360p a third of that; Veo 3.1 Lite 5-10 for 8 s depending on the plan; images 0). Each scene is checked against max_credits using Flow's own quote before anything is spent. Returns job ids immediately; use flow_wait for results.",
     inputSchema: shapes.generate,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
@@ -146,7 +146,7 @@ server.registerTool(
   "flow_assets",
   {
     title: "List project media",
-    description: "List the images and videos in the open Flow project (title and kind). Titles can be used as 'asset:<title>' in flow_generate or with flow_download.",
+    description: "List the images and videos in a Flow project (title and kind): the one named by flow_project, else the default tab's. Titles can be used as 'asset:<title>' in flow_generate or with flow_download.",
     inputSchema: shapes.assets,
     annotations: { readOnlyHint: true, openWorldHint: true },
   },
@@ -158,7 +158,7 @@ server.registerTool(
   {
     title: "Download existing project media",
     description:
-      "Download media that already exists in the Flow project, without regenerating it (no credits, including 1080p/2K upscales). Matches by the start of the title. `collection` fetches a whole Flow collection as ONE ZIP (originals, each under its own title): agent image batches put their images in a collection named <folder>-<job id> and download it that way.",
+      "Download media that already exists in a Flow project (flow_project, else the default tab's), without regenerating it (no credits, including 1080p/2K upscales). Matches by the start of the title. `collection` fetches a whole Flow collection as ONE ZIP (originals, each under its own title): agent image batches put their images in a collection named <folder>-<job id> and download it that way.",
     inputSchema: shapes.download,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   },
@@ -182,7 +182,7 @@ server.registerTool(
   {
     title: "Edit an existing video",
     description:
-      "Video-to-video edit of a clip already in the Flow project (relight, change weather/background, remove or restyle objects) using Flow's edit view. Queued like a generation; use flow_wait for the file. Spends credits without a prior quote (about 20 for a 4 s clip), so ask the user before calling.",
+      "Video-to-video edit of a clip already in the Flow project (relight, change weather/background, remove or restyle objects) using Flow's edit view. Queued like a generation; use flow_wait for the file. Edits in different Flow projects (flow_project) run at the same time, each in its own tab. Spends credits without a prior quote (about 20 for a 4 s clip), so ask the user before calling.",
     inputSchema: shapes.edit,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
@@ -218,7 +218,7 @@ server.registerTool(
   {
     title: "Move an item to Flow's Trash",
     description:
-      "Move one image, video or scene in the open Flow project to Flow's Trash, by its exact title from flow_assets. Recoverable: Flow keeps it in Trash with a Restore button. Never deletes permanently. Flow asks no confirmation of its own, so confirm with the user before calling. Refuses if two items share the title.",
+      "Move one image, video or scene in a Flow project (flow_project, else the default tab's) to Flow's Trash, by its exact title from flow_assets. Recoverable: Flow keeps it in Trash with a Restore button. Never deletes permanently. Flow asks no confirmation of its own, so confirm with the user before calling. Refuses if two items share the title.",
     inputSchema: shapes.trash,
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   },
@@ -253,7 +253,7 @@ server.registerTool(
   "flow_new_project",
   {
     title: "Start a new Flow project",
-    description: "Create a new, empty Google Flow project and open it in the Flow window, optionally with a name - for starting a film or ad from scratch. Free. Characters belong to a project, so make them again in the new one.",
+    description: "Create a new, empty Google Flow project, optionally with a name - for starting a film or ad from scratch. Free. By default the default Flow tab moves to it; with new_tab it opens in a tab of its own and the projects already open keep theirs, so they can all be worked on at once. Returns flow_project, the id the other tools take. Characters belong to a project, so make them again in the new one.",
     inputSchema: shapes.new_project,
     annotations: { openWorldHint: true },
   },
@@ -264,11 +264,23 @@ server.registerTool(
   "flow_characters",
   {
     title: "List characters",
-    description: "List the reusable characters in the open Flow project. Each can be used in a scene as 'asset:<name>'.",
+    description: "List the reusable characters in a Flow project (flow_project, else the default tab's). Each can be used in a scene as 'asset:<name>'.",
     inputSchema: shapes.characters,
     annotations: { readOnlyHint: true, openWorldHint: true },
   },
-  () => reply(patient("flow_characters", core.characters())),
+  (args) => reply(patient("flow_characters", core.characters(args))),
+);
+
+server.registerTool(
+  "flow_parallel",
+  {
+    title: "Set how many Flow projects work at once",
+    description:
+      "Read or set how many Flow projects (Chrome tabs) may work at the same time, 1 to 8 (3 unless changed; the choice is kept). Each Flow project has its own tab: jobs in different projects run side by side, jobs inside one project run in order. To make several videos at once, give each its own Flow project (open tabs are listed by flow_status; flow_new_project with new_tab makes one) and pass that flow_project to flow_generate, flow_edit, flow_extend, flow_continue or flow_agent_images. 1 goes back to one job at a time.",
+    inputSchema: shapes.parallel,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  (args) => reply(core.parallel(args)),
 );
 
 server.registerTool(

@@ -4,13 +4,16 @@ Local MCP server (stdio, TypeScript) that drives Google Flow in a dedicated Chro
 (`playwright-core`, `connectOverCDP` on port 9333). No extension. Goal: feature parity with
 OmniFlow (lingoflow.pro/omniflow), using subscription credits instead of the API.
 
-- `src/chrome.ts` launch/attach Chrome · `src/flow.ts` UI driver · `src/queue.ts` paced job queue
+- `src/chrome.ts` launch/attach Chrome, one tab per Flow project · `src/flow.ts` UI driver · `src/queue.ts` paced job
+  queue, one lane per Flow project
 - `src/core.ts` all tool logic + zod shapes (LocalCore) · `src/server.ts` localhost HTTP API + Studio page ·
   `src/remote.ts` RemoteCore (used when another process owns port 8787) · `src/index.ts` MCP tools · `src/studio.ts` standalone panel
 - `studio/index.html` Studio UI (single file, vanilla JS, mobile-first) · `src/chain.ts`, `src/assemble.ts` ffmpeg ·
   `src/techniques.ts` presets · `src/playbook.ts` guidance returned by `flow_status`
 - Test: `npm test` builds and runs test/*.test.mjs (no browser, no credits; GitHub runs it on every push on Mac,
-  Linux and Windows). Live: `node scripts/e2e.mjs <project> '<scenes json>'` (spends credits unless scenes are images)
+  Linux and Windows). Live: `node scripts/e2e.mjs <project> '<scenes json>'` (spends credits unless scenes are images).
+  Tabs, lanes and downloads end to end against a stand-in for Flow in a real Chrome, no account and no credits:
+  `npm run lab` (see ONE TAB PER FLOW PROJECT at the end of this file)
 
 ## Rules
 
@@ -907,3 +910,77 @@ The preview tool could not read the project while it lived in ~/Desktop; check t
 - Google TTS 429s come in two kinds: per-minute (several takes at once; Google names a PerMinute quota and a retryDelay)
   and daily. speakWithGemini waits out the per-minute one (up to 3 times) and only the daily one falls back to Kokoro;
   before, four parallel takes put two lines in the wrong voice with a note blaming the daily limit.
+- ONE TAB PER FLOW PROJECT (2026-12-28, asked for by a user who makes and edits several videos at once by hand, one
+  Chrome tab per Flow project; the tabs are DIFFERENT projects, and Flow has not refused any number of them). The queue
+  ran one job, then paused 25-70 s, on the first Flow tab. Now every Flow project is a lane
+  (queue.ts): inside a lane nothing changed (in order, one at a time, the same pause), lanes run side by side up to
+  `max_tabs` (flow_parallel, 1-8, default 3, kept in HOME/settings.json; FLOW_MCP_PARALLEL sets the default), and two
+  starts are never closer than a random 6-15 s (FLOW_MCP_STAGGER_MIN_S/MAX_S). With max_tabs 1 it is the old queue exactly.
+  HOW A JOB KEEPS TO ITS TAB: chrome.ts holds the job's page in an AsyncLocalStorage (withFlowPage); getFlowPage() returns
+  it, so none of the 14 entry points in flow.ts, nor the nested ones (runExtend -> downloadAsset, runAgentBatch and
+  createCharacter -> runGeneration), needed a page parameter. A job whose tab was closed stops with a message; it never
+  falls back to another tab, which would be another project.
+  WHICH PROJECT: every tool that drives Flow takes `flow_project` (an id or any address inside the project). A job is
+  tied to a project when it is queued (the one named, else the default tab's at that moment) and jobView shows it; at
+  run time pageForProject finds the tab on that project or opens one (Target.createTarget background:true, so nothing
+  comes to the front; newPage() as fallback). flow_status lists `tabs` (flow_project, title from the "Editable text"
+  box, default, working). flow_new_project takes `new_tab`. The user's tabs are never closed; the one exception is a
+  tab pageForProject opened a moment ago that turned out not to be the project (a sign-in page), closed at once.
+  THE DEFAULT TAB is chosen once (first Flow tab with a project, else first Flow tab) and then stays the default
+  wherever it goes; chosen afresh each time, "default" jumped to another project's tab while this one passed through
+  Flow's home page on the way to a new project. FLOW_MCP_TAB still pins only the default tab: a call that names a
+  flow_project, flow_status's `tabs` and new_tab go to other tabs, so a test copy must name its own test project.
+  ONE THING PER TAB: lanes are project ids, but what must not be shared is a tab, and the default tab changes project
+  (flow_new_project) while untied jobs take whatever it shows. So a job and every tool call take the TAB's turn
+  (LocalCore.inTurn, onProjectTab), and a call for a named project re-checks the tab still shows it after waiting.
+  WHY NOT SEVERAL JOBS IN ONE PROJECT: a job takes "the new tile(s) not in my before snapshot" as its result, a video
+  tile's only handle is its title, and runGeneration renames each finished tile - in another tab of the same project that
+  rename is itself a brand-new finished video, so job B would take, rename and download job A's clip. Error tiles are
+  "the first error tile in the grid" too. Whether a tile made in tab A even shows in tab B without a reload is NOT
+  known. Different projects have separate grids, so none of this arises. Same-project parallel needs a live mapping
+  first (does the tile show across tabs; does a video tile keep any handle from birth; is Reuse prompt on video tiles).
+  DOWNLOADS: all tabs share HOME/downloads, files arrive under a bare id, and "the new file is mine" broke. A PAGE's CDP
+  session that sent Browser.setDownloadBehavior with eventsEnabled gets Browser.downloadWillBegin for that page's
+  downloads only, with the id the file is saved under (checked in Chrome 159, four tabs downloading in the same
+  instant: each session heard exactly its own). fetchDownload keeps one session per tab, re-asserts the folder before
+  every download as before, and takes the announced file; a file nobody announced (~/Downloads fallback) is taken only
+  when no other unannounced download overlapped the wait, or its name is the one Chrome announced; if two unannounced
+  downloads do overlap, both fail in plain words rather than guess. A tab whose downloads Chrome has never announced
+  takes turns with other such tabs, as every download did before. Also fixed: the single "last size" slot never
+  settled while two new files sat in the folders. NOT known for real Flow: whether every kind of download (tile menu,
+  collection ZIP, Download scene, portrait) is announced to the page; the fallbacks above are for the ones that are not.
+  KNOWN, OLDER THAN THIS: characters.json and _cast/<name> are keyed by name alone, so two projects with a character
+  of the same name share one look and one portrait file.
+  BACKGROUND TABS WORK (checked in Chrome 159, headed, through connectOverCDP like chrome.ts): Playwright turns on focus
+  emulation for every page it attaches to, and four tabs in one window, one made with background:true, all reported
+  visibilityState "visible", hasFocus true, 60 frames a second, unthrottled timers, and took pointer moves and clicks
+  at the same moment. So nothing calls bringToFront. Never connect with noDefaults.
+  ALSO: agent-mode jobs (flow_agent_images, flow_continue) never overlap each other (they flip the agent's confirm and
+  image defaults, which save by themselves; per project or per account is not known). Tools that drive a tab outside
+  the queue (assets, download, trash, characters, character, character_edit, new_project on the default tab) go through
+  LocalCore.onTab: refused only while a job drives THAT tab, they hold the lane so no job starts under them (before,
+  one could, during the pacing pause), and take the tab's turn. The status readout does the same by hand and is skipped
+  while anything drives the default tab. flow_continue's look for an earlier take is made at once when the tab is free
+  and at the start of the job when it is not (it used to drive the tab unguarded). flow_download's clip-NN numbers are
+  handed out once per folder, since two projects can now download into one folder together. Costs read off the balance
+  (edit, continue, agent batch) get a note when other tabs were working. /api/health now says `tabs: true`, and a client
+  asked for flow_project/new_tab/flow_parallel refuses to send it to an older owner, which would drop the key and run
+  in the wrong project.
+  VERIFIED: npm test (26 new tests in test/unit.test.mjs: lanes, limit, stagger, pause, exclusive key, holds, download picking), and
+  scripts/lab/parallel-lab.mjs - the built server driven through its MCP tools against a stand-in for Flow
+  (scripts/lab/mock-flow.*: the classic layout's composer, settings popover, grid, tile menu, rename, download) in a real
+  Chrome with --host-resolver-rules pointing flow.google.com at it: three projects at once (about 185 s of work in 72 s), every
+  file checked to be its own job's from its own project, overlapping upscaled downloads, a tab opened for a project with
+  none, new_tab, a busy tab refusing a listing while an idle one answered, two projects downloading into one local
+  folder at once, and max_tabs 1 never overlapping. A six-project run (18 jobs, variants, upscales, 6 at once) saved every
+  file under the right job, and a tab closed under a running job failed that job in plain words and touched no other.
+  The stand-in proves this code's own machinery, NOT Flow's page.
+  RUN LIVE on flow.google.com the same day (the user's account, the user's OK for free images and two short clips):
+  flow_new_project with new_tab twice (two named projects, each in a background tab of its own, the default tab left on
+  Flow's home page); one free image in each project at the same time (started 7.6 s apart, 58 s and 56 s, both done 64 s
+  after the first started); then one 4 s 360p Omni clip in each at the same time (59 s and 65 s, both done 74 s after the
+  first started, quoted and charged 4 credits each). All four files were looked at: the kettle still and clip were in
+  project A's folder, the bicycle still and clip in project B's, each renamed in Flow to its own scene name. One after
+  another, with the pause, the same four jobs take about twice as long. NOT yet run live: more than two tabs at once,
+  flow_edit / flow_extend / flow_continue / an agent batch in two projects at once, frames or reference uploads in two
+  tabs at once, an upscaled download overlapping another, and a download Chrome does not announce to its tab.

@@ -40,7 +40,7 @@ and connects the tool to itself, so there is no separate "connect" step.
 
 **1.** Open your assistant and paste this:
 
-> *Set up Flow MCP from https://github.com/GTAI-1/flow-mcp for me. Install anything it needs that I don't
+> *Set up Flow MCP from https://github.com/vishaldesignerr/flow-mcp-parallel for me. Install anything it needs that I don't
 > have yet (Node.js 22 or newer, Google Chrome, FFmpeg and whisper.cpp), put it in my home folder, build
 > it, connect it to yourself, then run `npm run login`.*
 
@@ -107,7 +107,7 @@ cd ~
 ```
 
 ```bash
-git clone https://github.com/GTAI-1/flow-mcp.git
+git clone https://github.com/vishaldesignerr/flow-mcp-parallel.git flow-mcp
 ```
 
 ```bash
@@ -194,6 +194,19 @@ Everything you make is saved in the **flow-mcp-out** folder in your home folder.
 Voice, Restyle, Cut, Captions.
 
 ---
+
+## Several videos at once
+
+Working on more than one video? Give each its own Flow project, each in its own tab of the Flow Chrome
+window, exactly as you would by hand. Open the projects yourself, or ask *"Start a new Flow project called
+Tea ad in its own tab."* Then say which project each job is for:
+
+> *"In the Lamp ad project make the three clips we planned, and in the Tea ad project restyle the garden
+> clip to golden hour. Run them at the same time."*
+
+The projects make progress side by side, three at a time unless you ask for more or fewer (*"work on
+five Flow projects at once"*, or *"go back to one at a time"*). The scenes of one video still run one
+after another inside their own project, so they come out in order.
 
 ## If something goes wrong
 

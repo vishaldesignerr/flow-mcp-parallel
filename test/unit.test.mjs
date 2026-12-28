@@ -9,6 +9,7 @@ import { after, describe, test } from "node:test";
 const scratch = mkdtempSync(join(tmpdir(), "flow-mcp-test-"));
 process.env.FLOW_MCP_HOME = join(scratch, "home");
 process.env.FLOW_MCP_OUTPUT = join(scratch, "out");
+delete process.env.FLOW_MCP_PARALLEL; // the tests below expect the built-in number of tabs
 after(() => rmSync(scratch, { recursive: true, force: true }));
 
 const { inEnglish } = await import("../dist/chrome.js");
@@ -160,5 +161,280 @@ describe("Google speech limits", async () => {
   test("a daily 429 does not wait", () => {
     const e = { message: "Quota exceeded.", details: [{ violations: [{ quotaId: "GenerateRequestsPerDayPerProjectPerModel-FreeTier" }] }, { retryDelay: "3s" }] };
     assert.equal(perMinuteWait(e), undefined);
+  });
+});
+
+// ---- One tab per Flow project (2026-12-28) ------------------------------------------------------------------------
+
+describe("Flow project ids", async () => {
+  const { projectIdOf, projectRef } = await import("../dist/chrome.js");
+  const id = "0a1b2c3d-1111-2222-3333-444455556666";
+  test("read from the grid, an edit view and an address with ?hl=en", () => {
+    assert.equal(projectIdOf(`https://flow.google.com/project/${id}`), id);
+    assert.equal(projectIdOf(`https://flow.google.com/project/${id}/edit/9f8e7d6c-aaaa-bbbb-cccc-ddddeeeeffff?hl=en`), id);
+    assert.equal(projectIdOf(`https://labs.google/fx/tools/flow/project/${id.toUpperCase()}?hl=en`), id);
+  });
+  test("nothing on Flow's home page", () => {
+    assert.equal(projectIdOf("https://flow.google.com/?hl=en"), undefined);
+  });
+  test("a project can be named by id or by address", () => {
+    assert.equal(projectRef(` ${id} `), id);
+    assert.equal(projectRef(`https://flow.google.com/project/${id}?hl=en`), id);
+  });
+  test("anything else is refused in plain words", () => {
+    assert.throws(() => projectRef("My desk lamp ad"), /is not a Flow project/);
+  });
+});
+
+describe("the queue runs one lane per Flow project", async () => {
+  const { JobQueue } = await import("../dist/queue.js");
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const params = (flow_project, extra = {}) => ({ prompt: "p", type: "image", max_credits: 0, output_dir: "/tmp/x", file_stem: "scene-01", flow_project, ...extra });
+  // A runner that records who ran when, and how many ran together.
+  const recorder = (ms = 40) => {
+    const log = { order: [], peak: 0, now: new Set() };
+    const run = async (job) => {
+      log.now.add(job.id);
+      log.order.push(job.id);
+      log.peak = Math.max(log.peak, log.now.size);
+      await sleep(job.params.duration ?? ms);
+      log.now.delete(job.id);
+      if (job.params.prompt === "fail") throw new Error("nope");
+      return [`${job.id}.png`];
+    };
+    return { log, run };
+  };
+  const settled = async (queue, ms = 4000) => {
+    const end = Date.now() + ms;
+    while (Date.now() < end && queue.list().some((j) => j.status === "queued" || j.status === "running")) await sleep(10);
+    assert.ok(!queue.list().some((j) => j.status === "queued" || j.status === "running"), "queue did not finish in time");
+  };
+  const fast = { pauseMs: [0, 0], staggerMs: [0, 0], lane: (j) => j.params.flow_project ?? "" };
+
+  test("different projects run at the same time", async () => {
+    const { log, run } = recorder(80);
+    const queue = new JobQueue(run, { ...fast, concurrency: 3 });
+    for (const p of ["a", "b", "c"]) queue.add(params(p));
+    await settled(queue);
+    assert.equal(log.peak, 3);
+  });
+
+  test("jobs in one project run in order, never together", async () => {
+    const { log, run } = recorder(30);
+    const queue = new JobQueue(run, { ...fast, concurrency: 3 });
+    const ids = [queue.add(params("a")), queue.add(params("a")), queue.add(params("a"))].map((j) => j.id);
+    await settled(queue);
+    assert.deepEqual(log.order, ids);
+    assert.equal(log.peak, 1);
+  });
+
+  test("never more tabs at once than the setting allows", async () => {
+    const { log, run } = recorder(40);
+    const queue = new JobQueue(run, { ...fast, concurrency: 2 });
+    for (const p of ["a", "b", "c", "d", "e"]) queue.add(params(p));
+    await settled(queue);
+    assert.equal(log.peak, 2);
+    assert.equal(log.order.length, 5);
+  });
+
+  test("the setting is read afresh, so it can change while jobs wait", async () => {
+    const { log, run } = recorder(60);
+    let tabs = 1;
+    const queue = new JobQueue(run, { ...fast, concurrency: () => tabs });
+    for (const p of ["a", "b", "c", "d"]) queue.add(params(p));
+    await sleep(20);
+    assert.equal(log.peak, 1);
+    tabs = 3;
+    queue.kick();
+    await settled(queue);
+    assert.equal(log.peak, 3);
+  });
+
+  test("one at a time behaves as it always did: in order, with the pause between jobs", async () => {
+    const { log, run } = recorder(10);
+    const queue = new JobQueue(run, { concurrency: 1, pauseMs: [400, 400], staggerMs: [0, 0], lane: (j) => j.params.flow_project ?? "" });
+    const started = Date.now();
+    const ids = [queue.add(params("a")), queue.add(params("b")), queue.add(params("a"))].map((j) => j.id);
+    await sleep(100);
+    assert.match(queue.pausedReason ?? "", /^pacing: next generation in \d+s$/);
+    await settled(queue);
+    assert.deepEqual(log.order, ids);
+    assert.equal(log.peak, 1);
+    assert.ok(Date.now() - started >= 800, "two pauses of 400 ms between three jobs");
+  });
+
+  test("with several tabs the pause belongs to the tab that just worked", async () => {
+    const { log, run } = recorder(10);
+    const queue = new JobQueue(run, { concurrency: 2, pauseMs: [300, 300], staggerMs: [0, 0], lane: (j) => j.params.flow_project ?? "" });
+    const a1 = queue.add(params("a"));
+    const a2 = queue.add(params("a"));
+    const b1 = queue.add(params("b"));
+    await sleep(120);
+    // b did not wait for a's pause; a's second job is still waiting for it.
+    assert.equal(b1.status, "done");
+    assert.equal(a1.status, "done");
+    assert.equal(a2.status, "queued");
+    await settled(queue);
+    assert.equal(a2.status, "done");
+  });
+
+  test("starts are spaced out, never in the same instant", async () => {
+    const starts = [];
+    const ends = [];
+    const queue = new JobQueue(async () => {
+      starts.push(Date.now());
+      await sleep(1000);
+      ends.push(Date.now());
+      return [];
+    }, { concurrency: 3, pauseMs: [0, 0], staggerMs: [70, 70], lane: (j) => j.params.flow_project ?? "" });
+    for (const p of ["a", "b", "c"]) queue.add(params(p));
+    await settled(queue);
+    assert.equal(starts.length, 3);
+    assert.ok(starts[1] - starts[0] >= 60 && starts[2] - starts[1] >= 60, `gaps were ${starts[1] - starts[0]} and ${starts[2] - starts[1]} ms`);
+    assert.ok(starts[2] < ends[0], "the third started while the first was still working");
+  });
+
+  test("jobs that share an exclusive key never overlap, even in different projects", async () => {
+    const { log, run } = recorder(50);
+    const queue = new JobQueue(run, { ...fast, concurrency: 3, exclusive: (j) => (j.params.agent_scenes ? "agent" : undefined) });
+    const agentA = queue.add(params("a", { agent_scenes: ["x"] }));
+    const agentB = queue.add(params("b", { agent_scenes: ["y"] }));
+    const plain = queue.add(params("c"));
+    await sleep(25);
+    assert.equal(agentA.status, "running");
+    assert.equal(agentB.status, "queued");
+    assert.equal(plain.status, "running");
+    await settled(queue);
+    assert.equal(agentB.status, "done");
+  });
+
+  test("a chained scene waits for the scene it continues", async () => {
+    const { log, run } = recorder(40);
+    // Deliberately put in different lanes: the wait must hold without the lane's help.
+    const queue = new JobQueue(run, { ...fast, concurrency: 3, waitsFor: (j) => [j.params.chain_from].filter(Boolean) });
+    const first = queue.add(params("a"));
+    const second = queue.add(params("b", { chain_from: first.id }));
+    await sleep(15);
+    assert.equal(second.status, "queued");
+    await settled(queue);
+    assert.deepEqual(log.order, [first.id, second.id]);
+  });
+
+  test("a hold keeps the queue off a tab until it is let go", async () => {
+    const { log, run } = recorder(20);
+    const queue = new JobQueue(run, { ...fast, concurrency: 3 });
+    const release = queue.hold("a");
+    const held = queue.add(params("a"));
+    const free = queue.add(params("b"));
+    await sleep(60);
+    assert.equal(held.status, "queued");
+    assert.equal(free.status, "done");
+    assert.equal(queue.runningIn("a"), false);
+    release();
+    await settled(queue);
+    assert.equal(held.status, "done");
+  });
+
+  test("a failed job does not stop its lane or the others", async () => {
+    const { run } = recorder(15);
+    const queue = new JobQueue(run, { ...fast, concurrency: 2 });
+    const bad = queue.add(params("a", { prompt: "fail" }));
+    const next = queue.add(params("a"));
+    const other = queue.add(params("b"));
+    await settled(queue);
+    assert.equal(bad.status, "failed");
+    assert.equal(bad.error, "nope");
+    assert.equal(next.status, "done");
+    assert.equal(other.status, "done");
+  });
+
+  test("cancel and retry still work", async () => {
+    const { log, run } = recorder(30);
+    const queue = new JobQueue(run, { ...fast, concurrency: 1 });
+    const one = queue.add(params("a"));
+    const two = queue.add(params("a"));
+    queue.cancel(two.id);
+    await settled(queue);
+    assert.equal(two.status, "cancelled");
+    assert.equal(log.order.length, 1);
+    queue.retry(two.id);
+    await settled(queue);
+    assert.equal(two.status, "done");
+    assert.equal(one.status, "done");
+  });
+
+  test("with no options it is the old single queue", async () => {
+    const { log, run } = recorder(10);
+    const queue = new JobQueue(run, { pauseMs: [0, 0], staggerMs: [0, 0] });
+    const ids = [queue.add(params("a")), queue.add(params("b")), queue.add(params(undefined))].map((j) => j.id);
+    await settled(queue);
+    assert.deepEqual(log.order, ids);
+    assert.equal(log.peak, 1);
+    assert.equal(queue.concurrency, 1);
+  });
+});
+
+describe("downloads from several tabs", async () => {
+  const { pickDownload, sameDownloadName } = await import("../dist/flow.js");
+  const dir = "/home/x/.flow-mcp/downloads";
+  const sys = "/home/x/Downloads";
+  const mine = { guid: "11111111-aaaa-bbbb-cccc-000000000001", name: "Fox in snow.mp4" };
+  const theirs = "22222222-aaaa-bbbb-cccc-000000000002";
+  const foreign = (g) => g === theirs;
+
+  test("a tab takes the file Chrome announced for it, not the other tab's", () => {
+    const files = [{ dir, name: theirs }, { dir, name: mine.guid }];
+    assert.deepEqual(pickDownload(files, [mine], foreign, false), [{ dir, name: mine.guid }]);
+  });
+  test("while its own file has not arrived it takes nothing that is another tab's", () => {
+    assert.deepEqual(pickDownload([{ dir, name: theirs }], [mine], foreign, false), []);
+  });
+  test("an unannounced file is taken only when no other unannounced download overlapped", () => {
+    const stray = [{ dir, name: "33333333-aaaa-bbbb-cccc-000000000003" }];
+    assert.deepEqual(pickDownload(stray, [], foreign, true), stray);
+    assert.deepEqual(pickDownload(stray, [], foreign, false), []);
+  });
+  test("a file that fell back to ~/Downloads is matched by the name Chrome announced", () => {
+    const fell = [{ dir: sys, name: "Fox in snow (1).mp4" }, { dir: sys, name: "holiday.zip" }];
+    assert.deepEqual(pickDownload(fell, [mine], foreign, false), [fell[0]]);
+  });
+  test("names match with or without Chrome's (1)", () => {
+    assert.equal(sameDownloadName("Fox in snow.mp4", "Fox in snow.mp4"), true);
+    assert.equal(sameDownloadName("Fox in snow (2).mp4", "Fox in snow.mp4"), true);
+    assert.equal(sameDownloadName("Fox in snow.zip", "Fox in snow.mp4"), false);
+    assert.equal(sameDownloadName("other.mp4", "Fox in snow.mp4"), false);
+  });
+});
+
+describe("project tabs in the tools' inputs", () => {
+  test("flow_project is accepted where a call drives a project", () => {
+    const id = "0a1b2c3d-1111-2222-3333-444455556666";
+    for (const [shape, rest] of [
+      ["generate", { project: "p", scenes: [{ prompt: "a" }] }],
+      ["edit", { project: "p", asset: "clip", prompt: "x", acknowledge_cost: true }],
+      ["extend", { project: "p", asset: "clip", prompt: "x" }],
+      ["agent", { project: "p", scenes: ["a"] }],
+      ["assets", {}],
+      ["characters", {}],
+    ]) {
+      assert.equal(z.object(shapes[shape]).parse({ ...rest, flow_project: id }).flow_project, id, shape);
+    }
+  });
+  test("the tab setting takes 1 to 8", () => {
+    assert.equal(z.object(shapes.parallel).parse({ max_tabs: 4 }).max_tabs, 4);
+    assert.equal(z.object(shapes.parallel).parse({}).max_tabs, undefined);
+    assert.throws(() => z.object(shapes.parallel).parse({ max_tabs: 0 }));
+    assert.throws(() => z.object(shapes.parallel).parse({ max_tabs: 9 }));
+  });
+  test("a project that is not one is refused before anything is queued", async () => {
+    const core = new LocalCore();
+    await assert.rejects(core.generate({ project: "unit", scenes: [{ type: "image", prompt: "a", retries: 1 }], flow_project: "my lamp ad" }), /is not a Flow project/);
+  });
+  test("the saved tab setting is kept and read back", async () => {
+    const core = new LocalCore();
+    assert.equal((await core.parallel({})).max_tabs, 3);
+    assert.equal((await core.parallel({ max_tabs: 5 })).max_tabs, 5);
+    assert.equal((await new LocalCore().parallel({})).max_tabs, 5);
+    assert.equal((await core.parallel({ max_tabs: 1 })).max_tabs, 1);
   });
 });

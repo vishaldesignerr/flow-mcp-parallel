@@ -57,29 +57,59 @@ async function call(method: string, args: unknown): Promise<unknown> {
   return data;
 }
 
+// An owner from before 2026-12-28 knows nothing of project tabs and would drop `flow_project` without a word (unknown
+// keys are stripped), so the work would land in whatever project its one tab had open. Asked for by name, that must
+// fail loudly instead. The owner says so itself in /api/health.
+let ownerHasTabs = false;
+async function needsTabs(a: unknown): Promise<void> {
+  const args = (a ?? {}) as Record<string, unknown>;
+  if (ownerHasTabs || (args.flow_project === undefined && args.new_tab === undefined && args.max_tabs === undefined)) return;
+  const health = (await fetch(`http://127.0.0.1:${PORT}/api/health`, { signal: AbortSignal.timeout(5000) }).then(
+    (r) => r.json(),
+    () => null,
+  )) as { tabs?: boolean } | null;
+  if (health?.tabs) {
+    ownerHasTabs = true;
+    return;
+  }
+  throw new Error(
+    "The Flow process that owns the queue is an older version without project tabs, so this was not sent: it would have run in whatever project that process has open. " +
+      "Close Flow Studio if it is running, then fully quit and reopen this app so the new version takes over, and try again.",
+  );
+}
+const tabCall = async (method: string, args: unknown): Promise<unknown> => {
+  await needsTabs(args);
+  return call(method, args);
+};
+
 export class RemoteCore implements Core {
   status = (a: unknown) => call("status", a);
-  generate = (a: unknown) => call("generate", stageFiles(a));
+  generate = (a: unknown) => tabCall("generate", stageFiles(a));
   cancel = (a: unknown) => call("cancel", a);
   retry = (a: unknown) => call("retry", a);
-  assets = (a: unknown) => call("assets", a);
-  download = (a: unknown) => call("download", a);
+  assets = (a: unknown) => tabCall("assets", a);
+  download = (a: unknown) => tabCall("download", a);
   assemble = (a: unknown) => call("assemble", a);
   techniques = (a: unknown) => call("techniques", a);
   // Run here, not in the owner: they never touch Chrome, and the owner may be running older code.
   voices = voicesHere;
   narrate = narrateHere;
-  new_project = (a: unknown) => call("new_project", a);
-  character = (a: unknown) => call("character", stageFiles(a));
-  characters = () => call("characters", {});
-  character_edit = (a: unknown) => call("character_edit", a);
-  edit = (a: unknown) => call("edit", a);
-  extend = (a: unknown) => call("extend", a);
-  trash = (a: unknown) => call("trash", a);
+  new_project = (a: unknown) => tabCall("new_project", a);
+  character = (a: unknown) => tabCall("character", stageFiles(a));
+  characters = (a: unknown) => tabCall("characters", a ?? {});
+  character_edit = (a: unknown) => tabCall("character_edit", a);
+  edit = (a: unknown) => tabCall("edit", a);
+  extend = (a: unknown) => tabCall("extend", a);
+  trash = (a: unknown) => tabCall("trash", a);
+  // Always asks the owner whether it has tabs: an older one has no such setting to read or change.
+  parallel = async (a: unknown) => {
+    await needsTabs({ max_tabs: 0, ...((a ?? {}) as object) });
+    return call("parallel", a);
+  };
   discard = (a: unknown) => call("discard", a);
   set_key = (a: unknown) => call("set_key", a);
-  continue_shot = (a: unknown) => call("continue_shot", stageFiles(a));
-  agent = (a: unknown) => call("agent", stageFiles(a));
+  continue_shot = (a: unknown) => tabCall("continue_shot", stageFiles(a));
+  agent = (a: unknown) => tabCall("agent", stageFiles(a));
   outputs = () => call("outputs", {});
   // Captions, like narration, run here: they never touch the Flow Chrome.
   transcribe = transcribeHere;

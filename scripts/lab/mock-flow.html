@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Flow (stand-in)</title>
+<style>
+  body { margin: 0; font: 14px system-ui; background: #111; color: #eee; }
+  header, nav, flow-prompt-box { display: flex; gap: 8px; padding: 8px; align-items: center; }
+  .page-container { height: 420px; overflow: auto; border-top: 1px solid #333; border-bottom: 1px solid #333; }
+  #grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; padding: 10px; }
+  flow-grid-tile-container { display: block; position: relative; height: 150px; background: #222; border-radius: 8px; overflow: hidden; }
+  flow-grid-tile-container img { width: 100%; height: 110px; object-fit: cover; display: block; background: #345; }
+  flow-grid-tile-container .bar { display: none; position: absolute; top: 4px; right: 4px; }
+  flow-grid-tile-container.hover .bar { display: block; }
+  flow-grid-tile-container .cap { padding: 4px 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ProseMirror { flex: 1; min-height: 34px; background: #1b1b1b; border: 1px solid #444; border-radius: 6px; padding: 6px; }
+  .cdk-overlay-pane, [role=menu], #account { position: fixed; background: #2a2a2a; border: 1px solid #555; border-radius: 8px; padding: 10px; z-index: 10; }
+  .cdk-overlay-pane { left: 20px; bottom: 70px; display: flex; flex-wrap: wrap; gap: 6px; max-width: 560px; }
+  [role=menu] { display: flex; flex-direction: column; gap: 4px; }
+  [role=radio][aria-checked=true] { outline: 2px solid #8cf; }
+  button { font: inherit; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script>
+const $ = (sel, root = document) => root.querySelector(sel);
+const el = (tag, attrs = {}, ...kids) => {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "on") for (const [ev, fn] of Object.entries(v)) n.addEventListener(ev, fn);
+    else if (v === true) n.setAttribute(k, "");
+    else if (v !== false && v != null) n.setAttribute(k, v);
+  }
+  for (const kid of kids) n.append(kid);
+  return n;
+};
+const post = (path, data) => fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(data ?? {}) }).then((r) => r.json());
+const where = location.pathname.match(/^\/project\/([0-9a-f-]{36})/);
+const app = $("#app");
+
+if (!where) {
+  // Home: one button "New project", which opens /project/<uuid>.
+  app.append(el("h1", {}, "Flow (stand-in)"), el("button", { on: { click: async () => { const { id } = await post("/mock/new"); location.href = `/project/${id}`; } } }, "New project"));
+} else {
+  const PROJECT = where[1];
+  const settings = { type: "Image", mode: "Ingredients", aspect: "16:9", res: "720p", len: "8s", x: "x1" };
+  const cost = () => (settings.type === "Image" ? 0 : parseInt(settings.len) * (settings.res === "360p" ? 1 : 3)) * parseInt(settings.x.slice(1));
+  const closeOverlays = () => document.querySelectorAll(".cdk-overlay-pane, [role=menu], #account").forEach((n) => n.remove());
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeOverlays(); });
+
+  const name = el("input", { "aria-label": "Editable text", on: { keydown: (e) => { if (e.key === "Enter") { post(`/mock/title/${PROJECT}`, { title: name.value }); name.blur(); } } } });
+  const account = el("button", { "aria-label": "Account details", on: { click: () => {
+    closeOverlays();
+    document.body.append(el("div", { id: "account", style: "right:10px;top:50px" },
+      el("a", { href: "#" }, `Google Flow credits ${state.credits}`), " ",
+      el("button", { "aria-label": "Close account panel", on: { click: closeOverlays } }, "x")));
+  } } }, "Pro plan");
+  const nav = el("nav", { "aria-label": "Project navigation" }, ...["All media", "Images", "Videos", "Characters"].map((t) => el("button", {}, t)));
+  const grid = el("div", { id: "grid" });
+  const box = el("div", { class: "ProseMirror", contenteditable: "true", role: "textbox", "aria-label": "Prompt" });
+  const start = el("button", { "aria-label": "Start generation", disabled: true }, "→");
+  const clear = el("button", { "aria-label": "Clear prompt", hidden: true }, "×");
+  const trigger = el("button", { "aria-label": "Settings trigger" });
+  const label = () => { trigger.textContent = `${settings.type === "Image" ? "Nano Banana 3" : "Omni 1.2 Flash"} · ${settings.x}`; };
+  const typed = () => { const has = box.innerText.trim().length > 0; start.disabled = !has; clear.hidden = !has; };
+  box.addEventListener("input", typed);
+  clear.addEventListener("click", () => { box.innerText = ""; typed(); });
+  const radio = (group, value) => el("button", { role: "radio", "aria-label": value, "aria-checked": String(settings[group] === value), on: { click: () => { settings[group] = value; label(); openSettings(); } } }, value);
+  function openSettings() {
+    closeOverlays();
+    const pane = el("div", { class: "cdk-overlay-pane" },
+      radio("type", "Image"), radio("type", "Video"),
+      ...(settings.type === "Video" ? [radio("mode", "Frames"), radio("mode", "Ingredients"), radio("res", "360p"), radio("res", "720p"), radio("len", "4s"), radio("len", "6s"), radio("len", "8s")] : []),
+      ...(settings.type === "Video" ? ["16:9", "9:16"] : ["16:9", "9:16", "4:3", "3:4", "1:1"]).map((a) => radio("aspect", a)),
+      ...["x1", "x2", "x3", "x4"].map((x) => radio("x", x)),
+      el("span", { class: "credit-cost-label" }, el("a", { href: "#" }, `${cost()} credits`)));
+    document.body.append(pane);
+  }
+  trigger.addEventListener("click", () => ($(".cdk-overlay-pane") ? closeOverlays() : openSettings()));
+  start.addEventListener("click", async () => {
+    const prompt = box.innerText.replace(/\s+/g, " ").trim();
+    box.innerText = ""; typed();
+    await post(`/mock/generate/${PROJECT}`, { prompt, kind: settings.type.toLowerCase(), variants: parseInt(settings.x.slice(1)), cost: cost(), ...settings });
+    refresh();
+  });
+  label();
+  app.append(
+    el("header", {}, name, account),
+    nav,
+    el("main", {},
+      el("div", { class: "page-container" }, grid),
+      el("flow-project-page", {}, el("flow-prompt-box", {}, el("button", { "aria-label": "Agent", "aria-pressed": "false" }, "Agent"), box, clear, trigger, start))));
+
+  // Tiles are updated in place, newest first, so a hovered tile and its open menu survive a refresh.
+  let state = { tiles: [], credits: 0, title: "" };
+  const nodes = new Map();
+  const menu = (items, anchor) => {
+    document.querySelectorAll("[role=menu]").forEach((n) => { if (n.dataset.sub) n.remove(); });
+    const r = anchor.getBoundingClientRect();
+    const m = el("div", { role: "menu", style: `left:${Math.min(r.left, innerWidth - 220)}px;top:${r.bottom + 4}px` }, ...items.map(([text, fn]) => el("button", { role: "menuitem", on: { click: fn } }, text)));
+    document.body.append(m);
+    return m;
+  };
+  function tileNode(t) {
+    const node = el("flow-grid-tile-container", {});
+    node.addEventListener("mousemove", () => node.classList.add("hover"));
+    node.addEventListener("mouseleave", () => node.classList.remove("hover"));
+    const more = el("button", { "aria-label": "More options", on: { click: (e) => {
+      e.stopPropagation();
+      closeOverlays();
+      const cur = state.tiles.find((x) => x.id === t.id);
+      const sizes = cur.kind === "image" ? [["1K Original size", "original"], ["2K Upscaled", "upscaled"]] : [["720p Original size", "original"], ["1080p Upscaled", "upscaled"]];
+      const first = menu([
+        ["Rename", () => { closeOverlays(); renaming(node, cur); }],
+        ["Download", (ev) => { const sub = menu(sizes.map(([text, q]) => [text, () => { closeOverlays(); const a = el("a", { href: `/mock/media/${PROJECT}/${t.id}?q=${q}`, download: "" }); document.body.append(a); a.click(); a.remove(); }]), ev.target); sub.dataset.sub = "1"; sub.style.left = `${ev.target.getBoundingClientRect().right + 6}px`; }],
+        ["Move to trash", async () => { closeOverlays(); await post(`/mock/trash/${PROJECT}`, { id: t.id }); refresh(); }],
+      ], more);
+      first.dataset.root = "1";
+    } } }, "⋮");
+    node.append(el("div", { class: "media" }), el("div", { class: "cap" }), el("div", { class: "bar" }, more));
+    return node;
+  }
+  function renaming(node, t) {
+    const cap = $(".cap", node);
+    const input = el("input", { value: t.title });
+    cap.replaceChildren(input);
+    node.dataset.renaming = "1";
+    input.focus();
+    input.addEventListener("keydown", async (e) => {
+      if (e.key !== "Enter") return;
+      delete node.dataset.renaming;
+      await post(`/mock/rename/${PROJECT}`, { id: t.id, title: input.value });
+      refresh();
+    });
+  }
+  function paint(node, t) {
+    node.setAttribute("aria-label", t.failed ? "" : t.title);
+    const media = $(".media", node);
+    const want = `${t.kind}:${t.done}`;
+    if (media.dataset.is !== want) {
+      media.dataset.is = want;
+      const inner = el(t.kind === "image" ? "flow-image-tile" : "flow-video-tile", {});
+      // A finished image carries its media id; a finished video only its thumbnail, with nothing that names it.
+      if (t.done) inner.append(t.kind === "image" ? el("img", { "data-media-id": t.id, src: `/mock/thumb.png?${t.id.slice(0, 4)}`, alt: "" }) : el("img", { alt: "Generated video thumbnail", src: "/mock/thumb.png" }));
+      else inner.append(el("div", { class: "pct" }));
+      media.replaceChildren(inner);
+    }
+    const pct = $(".pct", media);
+    if (pct) pct.textContent = `${t.pct}%`;
+    if (!node.dataset.renaming) $(".cap", node).textContent = t.title;
+  }
+  async function refresh() {
+    state = await fetch(`/mock/state/${PROJECT}`).then((r) => r.json());
+    if (document.activeElement !== name) name.value = state.title;
+    const seen = new Set();
+    let prev = null;
+    for (const t of state.tiles) {
+      seen.add(t.id);
+      let node = nodes.get(t.id);
+      if (!node) { node = tileNode(t); nodes.set(t.id, node); }
+      paint(node, t);
+      const at = prev ? prev.nextSibling : grid.firstChild;
+      if (at !== node) grid.insertBefore(node, at);
+      prev = node;
+    }
+    for (const [id, node] of nodes) if (!seen.has(id)) { node.remove(); nodes.delete(id); }
+  }
+  refresh();
+  setInterval(refresh, 400);
+}
+</script>
+</body>
+</html>

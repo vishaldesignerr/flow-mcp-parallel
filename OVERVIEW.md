@@ -56,7 +56,7 @@ Mac is the tested platform. Windows support is new and hasn't been tried on a re
 
 ---
 
-## The toolkit: 20 tools
+## The toolkit: 21 tools
 
 ### Getting set up
 
@@ -66,6 +66,9 @@ Mac is the tested platform. Windows support is new and hasn't been tried on a re
 | **Progress Watcher** | Waits and reports as each shot finishes |
 | **Cancel** | Drops something that hasn't started yet |
 | **Retry Failed** | Re-runs anything that failed, with the same settings and file names |
+| **Side by Side** | Sets how many of your Flow projects work at the same time, from 1 to 8 (3 to start with). Each project gets its own tab in the Flow window, just as if you had opened them by hand, and they all make progress together |
+
+**Several videos at once.** Open each project in its own tab of the Flow window, or ask for a new project "in its own tab". Then say which project each job is for: "make the lamp ad in the Lamp project and the tea ad in the Tea project, at the same time". Different projects run side by side. The scenes of one video still run one after another inside their project, so they stay in order.
 
 ### Making things
 
